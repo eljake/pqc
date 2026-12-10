@@ -30,7 +30,9 @@ pqc keygen alice
 ```
 
 `keygen` never overwrites existing files. The `.sec` file is created with mode
-`0600` on Unix. **Never commit or share the `.sec` file.**
+`0600` on Unix. On Windows it inherits the folder's permissions and `keygen`
+prints a warning: keep it in a folder only you can read, such as your user
+profile. **Never commit or share the `.sec` file.**
 
 ### Encrypt
 
@@ -61,6 +63,17 @@ pqc decrypt --key alice.sec msg.enc            # prints to stdout
 Decryption fails if the key is wrong or if the data was corrupted, truncated,
 reordered or tampered with. In that case no further plaintext is written after
 the failing chunk.
+
+## Windows
+
+`pqc` builds and runs on Windows, and files and keys work on any platform.
+
+- **Use `-o FILE` and file paths, not pipes or `>`, in Windows PowerShell 5.1.**
+  It re-encodes the output of native programs as text, which corrupts
+  ciphertext. cmd.exe and PowerShell 7.4+ pass the bytes through unchanged.
+- Decrypting binary data without `-o` fails, because the Windows console only
+  accepts valid UTF-8 text.
+- When typing input on stdin, end it with Ctrl+Z then Enter (not Ctrl+D).
 
 ## Key file format
 

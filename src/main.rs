@@ -222,10 +222,19 @@ fn write_new(path: &Path, contents: &str, secret: bool) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    let _ = secret;
     o.open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .write_all(contents.as_bytes())?;
+    #[cfg(not(unix))]
+    if secret {
+        eprintln!(
+            "warning: {} was created with the folder's default permissions; \
+             make sure only you can read it",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    let _ = secret;
     Ok(())
 }
 
