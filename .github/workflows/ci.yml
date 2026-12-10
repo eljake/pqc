@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Command-line round trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=target/release/pqc
+          head -c 200000 /dev/urandom > plain.bin
+          "$bin" keygen ci
+          "$bin" encrypt --key ci.pub -o plain.bin.enc plain.bin
+          "$bin" decrypt --key ci.sec -o roundtrip.bin plain.bin.enc
+          cmp plain.bin roundtrip.bin
+          "$bin" encrypt --key ci.pub --text "hello" -o msg.enc
+          test "$("$bin" decrypt --key ci.sec msg.enc)" = "hello"
