@@ -1,3 +1,5 @@
 /target
 *.sec
 *.enc
+fancy.txt
+foobar.pub
