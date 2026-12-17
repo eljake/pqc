@@ -12,4 +12,5 @@ hkdf = "0.13.0"
 ml-kem = { version = "0.3.7", features = ["getrandom"] }
 rpassword = "7.5.5"
 sha2 = "0.11.3"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 zeroize = "1.9.2"

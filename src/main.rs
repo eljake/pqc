@@ -1,19 +1,22 @@
 //! pqc — hybrid post-quantum file/text encryption.
 //!
-//! ML-KEM-768 (FIPS 203) encapsulates a fresh shared secret per message,
-//! HKDF-SHA256 derives a 256-bit key, and ChaCha20-Poly1305 encrypts the
-//! data in authenticated 64 KiB chunks (truncation/reordering is detected).
+//! Default ("PQC2"): X25519 + ML-KEM-768 (FIPS 203) hybrid. Both shared
+//! secrets, plus the X25519 public keys and the ML-KEM ciphertext, are fed to
+//! HKDF-SHA256, so the message stays confidential unless BOTH X25519 and
+//! ML-KEM are broken. The 256-bit key encrypts the data with ChaCha20-Poly1305
+//! in authenticated 64 KiB chunks (truncation/reordering is detected).
 //!
-//! File format:
-//!   "PQC1" | ML-KEM-768 ciphertext (1088 B) | chunk* 
+//! File formats:
+//!   "PQC2" | ephemeral X25519 pk (32 B) | ML-KEM-768 ct (1088 B) | chunk*
+//!   "PQC1" | ML-KEM-768 ct (1088 B) | chunk*          (legacy, ML-KEM only)
 //! Each chunk is AEAD(plaintext <= 64 KiB). Nonce = 8-byte big-endian chunk
 //! counter | 3 zero bytes | final-chunk flag. The header is bound as AAD.
 //! The last chunk is always shorter than a full chunk (possibly empty).
 //!
-//! Secret keys are stored as the 64-byte FIPS 203 seed, by default encrypted
-//! with a passphrase (Argon2id -> ChaCha20-Poly1305). Output files are written
-//! to a temporary file and renamed only after success, so a failed or
-//! tampered decryption never leaves partial plaintext or clobbers a file.
+//! Secret keys are stored as seeds (ML-KEM 64 B [+ X25519 32 B]), by default
+//! encrypted with a passphrase (Argon2id -> ChaCha20-Poly1305). Output files
+//! are written to a temporary file and renamed only after success, so a failed
+//! or tampered decryption never leaves partial plaintext or clobbers a file.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -29,8 +32,11 @@ use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
 use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768, Seed};
 use sha2::Sha256;
+use x25519_dalek::{PublicKey as XPublic, StaticSecret as XSecret};
 
-const MAGIC: &[u8; 4] = b"PQC1";
+const MAGIC: &[u8; 4] = b"PQC1"; // legacy ML-KEM only
+const MAGIC2: &[u8; 4] = b"PQC2"; // X25519 + ML-KEM hybrid
+const X_LEN: usize = 32;
 const KEM_CT_LEN: usize = 1088; // ML-KEM-768 ciphertext
 const CHUNK: usize = 64 * 1024;
 const TAG: usize = 16;
@@ -40,6 +46,10 @@ const SEC_ENC_PREFIX: &str = "pqc-mlkem768-secret-argon2id-v1:";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const SEED_LEN: usize = 64;
+const HYB_PUB_PREFIX: &str = "pqc-x25519-mlkem768-public:";
+const HYB_SEC_PREFIX: &str = "pqc-x25519-mlkem768-secret:";
+const HYB_SEC_ENC_PREFIX: &str = "pqc-x25519-mlkem768-secret-argon2id-v1:";
+const HYBRID_INFO: &[u8] = b"pqc-tool v2 x25519+mlkem768 chacha20poly1305 key";
 const HKDF_INFO: &[u8] = b"pqc-tool v1 chacha20poly1305 key";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -59,6 +69,9 @@ enum Cmd {
         /// Store the secret key unencrypted (not recommended)
         #[arg(long)]
         no_passphrase: bool,
+        /// Generate a legacy ML-KEM-only key (no X25519 hybrid)
+        #[arg(long)]
+        pq_only: bool,
     },
     /// Encrypt a file (or stdin) to a public key
     Encrypt {
@@ -96,22 +109,22 @@ fn main() {
 
 fn run() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Keygen { name, no_passphrase } => keygen(&name, no_passphrase),
+        Cmd::Keygen { name, no_passphrase, pq_only } => keygen(&name, no_passphrase, pq_only),
         Cmd::Encrypt { key, input, output, text } => {
-            let ek = read_public(&key)?;
+            let pk = read_public(&key)?;
             let mut r: Box<dyn Read> = match (text, input) {
                 (Some(t), _) => Box::new(io::Cursor::new(t.into_bytes())),
                 (None, i) => open_in(i.as_deref())?,
             };
             let mut w = open_out(output.as_deref(), true, false)?;
-            encrypt(&ek, &mut r, &mut w)?;
+            encrypt(&pk, &mut r, &mut w)?;
             w.finish()
         }
         Cmd::Decrypt { key, input, output } => {
-            let dk = read_secret(&key)?;
+            let sk = read_secret(&key)?;
             let mut r = open_in(input.as_deref())?;
             let mut w = open_out(output.as_deref(), false, true)?;
-            decrypt(&dk, &mut r, &mut w)?;
+            decrypt(&sk, &mut r, &mut w)?;
             w.finish()
         }
     }
@@ -119,12 +132,49 @@ fn run() -> Result<()> {
 
 // ---------- crypto ----------
 
+/// A recipient's public key.
+enum PubKey {
+    Pq(EncapsulationKey<MlKem768>),
+    Hybrid(EncapsulationKey<MlKem768>, [u8; X_LEN]),
+}
+
+/// A recipient's secret key.
+enum SecKey {
+    Pq(DecapsulationKey<MlKem768>),
+    Hybrid(DecapsulationKey<MlKem768>, Zeroizing<[u8; X_LEN]>),
+}
+
+fn cipher_from(key: &[u8; 32]) -> ChaCha20Poly1305 {
+    ChaCha20Poly1305::new(&Key::from(*key))
+}
+
 fn derive_cipher(shared: &[u8]) -> ChaCha20Poly1305 {
     let mut key = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(Some(MAGIC), shared)
         .expand(HKDF_INFO, &mut *key)
         .expect("32 bytes is a valid HKDF output length");
-    ChaCha20Poly1305::new(&Key::from(*key))
+    cipher_from(&key)
+}
+
+/// Combine both shared secrets and bind every public value into the key.
+fn derive_hybrid_cipher(
+    ss_kem: &[u8],
+    ss_x: &[u8],
+    eph_pk: &[u8; X_LEN],
+    recip_pk: &[u8; X_LEN],
+    kem_ct: &[u8],
+) -> ChaCha20Poly1305 {
+    let mut ikm = Zeroizing::new(Vec::with_capacity(ss_kem.len() + ss_x.len() + 2 * X_LEN + kem_ct.len()));
+    ikm.extend_from_slice(ss_kem);
+    ikm.extend_from_slice(ss_x);
+    ikm.extend_from_slice(eph_pk);
+    ikm.extend_from_slice(recip_pk);
+    ikm.extend_from_slice(kem_ct);
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(MAGIC2), &ikm)
+        .expand(HYBRID_INFO, &mut *key)
+        .expect("32 bytes is a valid HKDF output length");
+    cipher_from(&key)
 }
 
 fn nonce(counter: u64, last: bool) -> Nonce {
@@ -148,21 +198,42 @@ fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-fn encrypt(ek: &EncapsulationKey<MlKem768>, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
-    let (kem_ct, shared) = ek.encapsulate();
-    let cipher = derive_cipher(shared.as_slice());
-
-    let mut header = MAGIC.to_vec();
-    header.extend_from_slice(kem_ct.as_slice());
+fn encrypt(pk: &PubKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    let (header, cipher) = match pk {
+        PubKey::Pq(ek) => {
+            let (ct, ss) = ek.encapsulate();
+            let mut header = MAGIC.to_vec();
+            header.extend_from_slice(ct.as_slice());
+            (header, derive_cipher(ss.as_slice()))
+        }
+        PubKey::Hybrid(ek, xpk) => {
+            let (ct, ss_kem) = ek.encapsulate();
+            let mut seed = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *seed).map_err(|e| e.to_string())?;
+            let eph = XSecret::from(*seed);
+            let eph_pk = XPublic::from(&eph).to_bytes();
+            let ss_x = eph.diffie_hellman(&XPublic::from(*xpk));
+            if !ss_x.was_contributory() {
+                return Err("invalid X25519 public key (low-order point)".into());
+            }
+            let mut header = MAGIC2.to_vec();
+            header.extend_from_slice(&eph_pk);
+            header.extend_from_slice(ct.as_slice());
+            (header, derive_hybrid_cipher(ss_kem.as_slice(), ss_x.as_bytes(), &eph_pk, xpk, ct.as_slice()))
+        }
+    };
     w.write_all(&header)?;
+    encrypt_stream(&cipher, &header, r, w)
+}
 
+fn encrypt_stream(cipher: &ChaCha20Poly1305, header: &[u8], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     let mut buf = vec![0u8; CHUNK];
     let mut counter = 0u64;
     loop {
         let n = read_full(r, &mut buf)?;
         let last = n < CHUNK;
         let ct = cipher
-            .encrypt(&nonce(counter, last), Payload { msg: &buf[..n], aad: &header })
+            .encrypt(&nonce(counter, last), Payload { msg: &buf[..n], aad: header })
             .map_err(|_| "encryption failed")?;
         w.write_all(&ct)?;
         if last {
@@ -172,23 +243,47 @@ fn encrypt(ek: &EncapsulationKey<MlKem768>, r: &mut dyn Read, w: &mut dyn Write)
     }
 }
 
-fn decrypt(dk: &DecapsulationKey<MlKem768>, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
-    let ct_len = KEM_CT_LEN;
-    let mut header = vec![0u8; MAGIC.len() + ct_len];
-    if read_full(r, &mut header)? != header.len() || &header[..4] != MAGIC {
-        return Err("not a pqc file (bad or truncated header)".into());
+fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    const BAD_HEADER: &str = "not a pqc file (bad or truncated header)";
+    let mut magic = [0u8; 4];
+    if read_full(r, &mut magic)? != magic.len() {
+        return Err(BAD_HEADER.into());
     }
-    let kem_ct = Ciphertext::<MlKem768>::try_from(&header[4..]).map_err(|_| "bad KEM ciphertext")?;
-    let shared = dk.decapsulate(&kem_ct);
-    let cipher = derive_cipher(shared.as_slice());
+    let x_len = if &magic == MAGIC2 { X_LEN } else if &magic == MAGIC { 0 } else { return Err(BAD_HEADER.into()) };
+    let mut header = magic.to_vec();
+    header.resize(4 + x_len + KEM_CT_LEN, 0);
+    if read_full(r, &mut header[4..])? != header.len() - 4 {
+        return Err(BAD_HEADER.into());
+    }
+    let kem_ct = Ciphertext::<MlKem768>::try_from(&header[4 + x_len..]).map_err(|_| "bad KEM ciphertext")?;
 
+    let cipher = match (sk, &magic) {
+        (SecKey::Pq(dk), m) if m == MAGIC => derive_cipher(dk.decapsulate(&kem_ct).as_slice()),
+        (SecKey::Hybrid(dk, xsk), m) if m == MAGIC2 => {
+            let eph_pk: [u8; X_LEN] = header[4..4 + X_LEN].try_into().expect("slice length");
+            let xsk = XSecret::from(**xsk);
+            let ss_x = xsk.diffie_hellman(&XPublic::from(eph_pk));
+            if !ss_x.was_contributory() {
+                return Err("invalid ephemeral X25519 key in file".into());
+            }
+            let my_pk = XPublic::from(&xsk).to_bytes();
+            let ss_kem = dk.decapsulate(&kem_ct);
+            derive_hybrid_cipher(ss_kem.as_slice(), ss_x.as_bytes(), &eph_pk, &my_pk, kem_ct.as_slice())
+        }
+        (SecKey::Pq(_), _) => return Err("file is encrypted to a hybrid key; this secret key is ML-KEM only".into()),
+        (SecKey::Hybrid(..), _) => return Err("file is a legacy ML-KEM-only file; use the matching ML-KEM-only key".into()),
+    };
+    decrypt_stream(&cipher, &header, r, w)
+}
+
+fn decrypt_stream(cipher: &ChaCha20Poly1305, header: &[u8], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     let mut buf = vec![0u8; CHUNK + TAG];
     let mut counter = 0u64;
     loop {
         let n = read_full(r, &mut buf)?;
         let last = n < CHUNK + TAG;
         let pt = cipher
-            .decrypt(&nonce(counter, last), Payload { msg: &buf[..n], aad: &header })
+            .decrypt(&nonce(counter, last), Payload { msg: &buf[..n], aad: header })
             .map_err(|_| "decryption failed: wrong key, or data corrupted/truncated/tampered")?;
         w.write_all(&pt)?;
         if last {
@@ -240,34 +335,34 @@ fn wrapping_cipher(pass: &str, salt: &[u8]) -> Result<ChaCha20Poly1305> {
     Ok(ChaCha20Poly1305::new(&Key::from(*key)))
 }
 
-fn wrap_seed(seed: &[u8], pass: &str) -> Result<String> {
+fn wrap_secret(prefix: &str, secret: &[u8], pass: &str) -> Result<String> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
     let ct = wrapping_cipher(pass, &salt)?
-        .encrypt(&Nonce::from(nonce), Payload { msg: seed, aad: SEC_ENC_PREFIX.as_bytes() })
+        .encrypt(&Nonce::from(nonce), Payload { msg: secret, aad: prefix.as_bytes() })
         .map_err(|_| "key encryption failed")?;
     let mut blob = salt.to_vec();
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&ct);
-    Ok(format!("{SEC_ENC_PREFIX}{}\n", hex(&blob)))
+    Ok(format!("{prefix}{}\n", hex(&blob)))
 }
 
-fn unwrap_seed(blob: &[u8], pass: &str) -> Result<Zeroizing<Vec<u8>>> {
-    if blob.len() != SALT_LEN + NONCE_LEN + SEED_LEN + TAG {
+fn unwrap_secret(prefix: &str, blob: &[u8], pass: &str, secret_len: usize) -> Result<Zeroizing<Vec<u8>>> {
+    if blob.len() != SALT_LEN + NONCE_LEN + secret_len + TAG {
         return Err("encrypted secret key has wrong length".into());
     }
     let (salt, rest) = blob.split_at(SALT_LEN);
     let (nonce, ct) = rest.split_at(NONCE_LEN);
     let nonce = Nonce::try_from(nonce).map_err(|_| "bad nonce")?;
     let pt = wrapping_cipher(pass, salt)?
-        .decrypt(&nonce, Payload { msg: ct, aad: SEC_ENC_PREFIX.as_bytes() })
+        .decrypt(&nonce, Payload { msg: ct, aad: prefix.as_bytes() })
         .map_err(|_| "wrong passphrase, or secret key file is corrupted")?;
     Ok(Zeroizing::new(pt))
 }
 
-fn keygen(name: &Path, no_passphrase: bool) -> Result<()> {
+fn keygen(name: &Path, no_passphrase: bool, pq_only: bool) -> Result<()> {
     // Ask for the passphrase before creating anything.
     let pass = if no_passphrase { None } else { Some(passphrase(true)?) };
 
@@ -282,12 +377,30 @@ fn keygen(name: &Path, no_passphrase: bool) -> Result<()> {
     };
     let (pub_path, sec_path) = (with(".pub"), with(".sec"));
 
-    let sec = match &pass {
-        Some(p) => Zeroizing::new(wrap_seed(seed.as_slice(), p)?),
-        None => Zeroizing::new(format!("{SEC_PREFIX}{}\n", hex(seed.as_slice()))),
+    let (pub_text, sec_text) = if pq_only {
+        let sec = match &pass {
+            Some(p) => wrap_secret(SEC_ENC_PREFIX, seed.as_slice(), p)?,
+            None => format!("{SEC_PREFIX}{}\n", hex(seed.as_slice())),
+        };
+        (format!("{PUB_PREFIX}{}\n", hex(ek.to_bytes().as_slice())), sec)
+    } else {
+        let mut xs = Zeroizing::new([0u8; X_LEN]);
+        getrandom::fill(&mut *xs).map_err(|e| e.to_string())?;
+        let xpk = XPublic::from(&XSecret::from(*xs)).to_bytes();
+        let mut secret = Zeroizing::new(seed.as_slice().to_vec());
+        secret.extend_from_slice(&*xs);
+        let sec = match &pass {
+            Some(p) => wrap_secret(HYB_SEC_ENC_PREFIX, &secret, p)?,
+            None => format!("{HYB_SEC_PREFIX}{}\n", hex(&secret)),
+        };
+        let mut pk = xpk.to_vec();
+        pk.extend_from_slice(ek.to_bytes().as_slice());
+        (format!("{HYB_PUB_PREFIX}{}\n", hex(&pk)), sec)
     };
-    write_new(&sec_path, &sec, true)?;
-    if let Err(e) = write_new(&pub_path, &format!("{PUB_PREFIX}{}\n", hex(ek.to_bytes().as_slice())), false) {
+    let sec_text = Zeroizing::new(sec_text);
+
+    write_new(&sec_path, &sec_text, true)?;
+    if let Err(e) = write_new(&pub_path, &pub_text, false) {
         let _ = fs::remove_file(&sec_path); // don't leave a half-created keypair
         return Err(e);
     }
@@ -326,31 +439,56 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?))
 }
 
-fn read_public(path: &Path) -> Result<EncapsulationKey<MlKem768>> {
-    let s = read_key_file(path)?;
-    let body = s
-        .trim()
-        .strip_prefix(PUB_PREFIX)
-        .ok_or_else(|| format!("{}: not a valid public key file", path.display()))?;
-    let bytes = unhex(body)?;
-    let key = ml_kem::Key::<EncapsulationKey<MlKem768>>::try_from(bytes.as_slice())
-        .map_err(|_| "public key has wrong length")?;
+fn parse_ek(bytes: &[u8]) -> Result<EncapsulationKey<MlKem768>> {
+    let key = ml_kem::Key::<EncapsulationKey<MlKem768>>::try_from(bytes).map_err(|_| "public key has wrong length")?;
     Ok(EncapsulationKey::<MlKem768>::new(&key).map_err(|_| "invalid public key")?)
 }
 
-fn read_secret(path: &Path) -> Result<DecapsulationKey<MlKem768>> {
+fn parse_seed(bytes: &[u8]) -> Result<DecapsulationKey<MlKem768>> {
+    let seed = Seed::try_from(bytes).map_err(|_| "secret key has wrong length")?;
+    Ok(DecapsulationKey::<MlKem768>::from_seed(seed))
+}
+
+fn read_public(path: &Path) -> Result<PubKey> {
     let s = read_key_file(path)?;
     let s = s.trim();
-    let seed_bytes: Zeroizing<Vec<u8>> = if let Some(body) = s.strip_prefix(SEC_ENC_PREFIX) {
-        let blob = unhex(body)?;
-        unwrap_seed(&blob, &passphrase(false)?)?
-    } else if let Some(body) = s.strip_prefix(SEC_PREFIX) {
-        Zeroizing::new(unhex(body)?)
+    if let Some(body) = s.strip_prefix(HYB_PUB_PREFIX) {
+        let bytes = unhex(body)?;
+        if bytes.len() < X_LEN {
+            return Err("public key has wrong length".into());
+        }
+        let xpk: [u8; X_LEN] = bytes[..X_LEN].try_into().expect("slice length");
+        Ok(PubKey::Hybrid(parse_ek(&bytes[X_LEN..])?, xpk))
+    } else if let Some(body) = s.strip_prefix(PUB_PREFIX) {
+        Ok(PubKey::Pq(parse_ek(&unhex(body)?)?))
+    } else {
+        Err(format!("{}: not a valid public key file", path.display()).into())
+    }
+}
+
+fn read_secret(path: &Path) -> Result<SecKey> {
+    let s = read_key_file(path)?;
+    let s = s.trim();
+    let (hybrid, bytes): (bool, Zeroizing<Vec<u8>>) = if let Some(b) = s.strip_prefix(HYB_SEC_ENC_PREFIX) {
+        (true, unwrap_secret(HYB_SEC_ENC_PREFIX, &unhex(b)?, &passphrase(false)?, SEED_LEN + X_LEN)?)
+    } else if let Some(b) = s.strip_prefix(SEC_ENC_PREFIX) {
+        (false, unwrap_secret(SEC_ENC_PREFIX, &unhex(b)?, &passphrase(false)?, SEED_LEN)?)
+    } else if let Some(b) = s.strip_prefix(HYB_SEC_PREFIX) {
+        (true, Zeroizing::new(unhex(b)?))
+    } else if let Some(b) = s.strip_prefix(SEC_PREFIX) {
+        (false, Zeroizing::new(unhex(b)?))
     } else {
         return Err(format!("{}: not a valid secret key file", path.display()).into());
     };
-    let seed = Seed::try_from(seed_bytes.as_slice()).map_err(|_| "secret key has wrong length")?;
-    Ok(DecapsulationKey::<MlKem768>::from_seed(seed))
+    if hybrid {
+        if bytes.len() != SEED_LEN + X_LEN {
+            return Err("secret key has wrong length".into());
+        }
+        let xs: [u8; X_LEN] = bytes[SEED_LEN..].try_into().expect("slice length");
+        Ok(SecKey::Hybrid(parse_seed(&bytes[..SEED_LEN])?, Zeroizing::new(xs)))
+    } else {
+        Ok(SecKey::Pq(parse_seed(&bytes)?))
+    }
 }
 
 // ---------- io ----------
@@ -439,54 +577,124 @@ fn open_out(p: Option<&Path>, binary: bool, private: bool) -> Result<Sink> {
 mod tests {
     use super::*;
 
-    fn roundtrip(data: &[u8]) {
+    fn pq_pair() -> (SecKey, PubKey) {
         let (dk, ek) = MlKem768::generate_keypair();
-        let mut ct = Vec::new();
-        encrypt(&ek, &mut &data[..], &mut ct).unwrap();
-        let mut pt = Vec::new();
-        decrypt(&dk, &mut &ct[..], &mut pt).unwrap();
-        assert_eq!(pt, data);
+        (SecKey::Pq(dk), PubKey::Pq(ek))
     }
+
+    fn hybrid_pair() -> (SecKey, PubKey) {
+        let (dk, ek) = MlKem768::generate_keypair();
+        let mut xs = [0u8; X_LEN];
+        getrandom::fill(&mut xs).unwrap();
+        let xpk = XPublic::from(&XSecret::from(xs)).to_bytes();
+        (SecKey::Hybrid(dk, Zeroizing::new(xs)), PubKey::Hybrid(ek, xpk))
+    }
+
+    fn enc(pk: &PubKey, data: &[u8]) -> Vec<u8> {
+        let mut ct = Vec::new();
+        encrypt(pk, &mut &data[..], &mut ct).unwrap();
+        ct
+    }
+
+    fn dec(sk: &SecKey, c: &[u8]) -> Result<Vec<u8>> {
+        let mut pt = Vec::new();
+        decrypt(sk, &mut &c[..], &mut pt).map(|_| pt)
+    }
+
+    const SIZES: [usize; 7] = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK, 3 * CHUNK + 17];
 
     #[test]
     fn roundtrips() {
-        for n in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK, 3 * CHUNK + 17] {
-            roundtrip(&vec![0xab; n]);
+        for (sk, pk) in [pq_pair(), hybrid_pair()] {
+            for n in SIZES {
+                let data = vec![0xab; n];
+                assert_eq!(dec(&sk, &enc(&pk, &data)).unwrap(), data);
+            }
         }
     }
 
     #[test]
     fn detects_tamper_truncation_wrong_key() {
+        for (pair, other, hdr) in [
+            (pq_pair(), pq_pair(), 4 + KEM_CT_LEN),
+            (hybrid_pair(), hybrid_pair(), 4 + X_LEN + KEM_CT_LEN),
+        ] {
+            let ((sk, pk), (sk2, _)) = (pair, other);
+            let data = vec![7u8; 2 * CHUNK + 5];
+            let ct = enc(&pk, &data);
+            assert!(dec(&sk, &ct).is_ok());
+            assert!(dec(&sk2, &ct).is_err());
+
+            // flip a bit in every region: magic, header (x25519 / kem), body, tag
+            for pos in [0, 5, hdr - 1, hdr + 10, ct.len() - 1] {
+                let mut t = ct.clone();
+                t[pos] ^= 1;
+                assert!(dec(&sk, &t).is_err(), "tamper at {pos} undetected");
+            }
+            // drop the final chunk exactly at a chunk boundary
+            assert!(dec(&sk, &ct[..hdr + 2 * (CHUNK + TAG)]).is_err());
+            assert!(dec(&sk, &ct[..ct.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
+    fn both_halves_are_required() {
+        // Same ML-KEM key, different X25519 key: must not decrypt.
         let (dk, ek) = MlKem768::generate_keypair();
-        let (dk2, _) = MlKem768::generate_keypair();
-        let data = vec![7u8; 2 * CHUNK + 5];
-        let mut ct = Vec::new();
-        encrypt(&ek, &mut &data[..], &mut ct).unwrap();
-        let dec = |dk: &DecapsulationKey<MlKem768>, c: &[u8]| decrypt(dk, &mut &c[..], &mut Vec::new());
+        let seed = dk.to_seed().unwrap();
+        let mk = |x: u8| {
+            let xs = [x; X_LEN];
+            (
+                SecKey::Hybrid(DecapsulationKey::<MlKem768>::from_seed(seed.clone()), Zeroizing::new(xs)),
+                PubKey::Hybrid(ek.clone(), XPublic::from(&XSecret::from(xs)).to_bytes()),
+            )
+        };
+        let ((sk1, pk1), (sk2, _)) = (mk(1), mk(2));
+        let ct = enc(&pk1, b"secret");
+        assert_eq!(dec(&sk1, &ct).unwrap(), b"secret");
+        assert!(dec(&sk2, &ct).is_err());
+        // Same X25519 key, different ML-KEM key.
+        let (sk3, _) = hybrid_pair();
+        let SecKey::Hybrid(dk3, _) = sk3 else { unreachable!() };
+        assert!(dec(&SecKey::Hybrid(dk3, Zeroizing::new([1u8; X_LEN])), &ct).is_err());
+    }
 
-        assert!(dec(&dk, &ct).is_ok());
-        assert!(dec(&dk2, &ct).is_err());
+    #[test]
+    fn rejects_key_format_mismatch() {
+        let (sk_pq, pk_pq) = pq_pair();
+        let (sk_h, pk_h) = hybrid_pair();
+        assert!(dec(&sk_h, &enc(&pk_pq, b"x")).is_err());
+        assert!(dec(&sk_pq, &enc(&pk_h, b"x")).is_err());
+    }
 
-        let mut t = ct.clone();
-        *t.last_mut().unwrap() ^= 1;
-        assert!(dec(&dk, &t).is_err());
+    #[test]
+    fn rejects_low_order_x25519_keys() {
+        let (_, ek) = MlKem768::generate_keypair();
+        let mut out = Vec::new();
+        assert!(encrypt(&PubKey::Hybrid(ek, [0u8; X_LEN]), &mut &b"x"[..], &mut out).is_err());
 
-        // drop the final chunk exactly at a chunk boundary
-        let cut = MAGIC.len() + 1088 + 2 * (CHUNK + TAG);
-        assert!(dec(&dk, &ct[..cut]).is_err());
-        assert!(dec(&dk, &ct[..ct.len() - 1]).is_err());
+        let (sk, pk) = hybrid_pair();
+        let mut ct = enc(&pk, b"x");
+        ct[4..4 + X_LEN].fill(0); // all-zero ephemeral public key
+        assert!(dec(&sk, &ct).is_err());
     }
 
     #[test]
     fn key_wrapping() {
-        let seed = [9u8; SEED_LEN];
-        let enc = wrap_seed(&seed, "hunter2").unwrap();
-        let blob = unhex(enc.trim().strip_prefix(SEC_ENC_PREFIX).unwrap()).unwrap();
-        assert_eq!(&unwrap_seed(&blob, "hunter2").unwrap()[..], &seed[..]);
-        assert!(unwrap_seed(&blob, "wrong").is_err());
-        let mut bad = blob.clone();
-        bad[SALT_LEN + NONCE_LEN] ^= 1;
-        assert!(unwrap_seed(&bad, "hunter2").is_err());
+        let secret = [9u8; SEED_LEN + X_LEN];
+        for prefix in [SEC_ENC_PREFIX, HYB_SEC_ENC_PREFIX] {
+            let enc = wrap_secret(prefix, &secret, "hunter2").unwrap();
+            let blob = unhex(enc.trim().strip_prefix(prefix).unwrap()).unwrap();
+            let n = secret.len();
+            assert_eq!(&unwrap_secret(prefix, &blob, "hunter2", n).unwrap()[..], &secret[..]);
+            assert!(unwrap_secret(prefix, &blob, "wrong", n).is_err());
+            let mut bad = blob.clone();
+            bad[SALT_LEN + NONCE_LEN] ^= 1;
+            assert!(unwrap_secret(prefix, &bad, "hunter2", n).is_err());
+            // a key wrapped under one prefix must not unwrap under the other
+            let other = if prefix == SEC_ENC_PREFIX { HYB_SEC_ENC_PREFIX } else { SEC_ENC_PREFIX };
+            assert!(unwrap_secret(other, &blob, "hunter2", n).is_err());
+        }
     }
 
     #[test]

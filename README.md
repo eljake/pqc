@@ -2,9 +2,11 @@
 
 Post-quantum hybrid file and text encryption in Rust.
 
-`pqc` encrypts data to a recipient's **ML-KEM-768** (FIPS 203) public key. A fresh
-shared secret is encapsulated for every message, a 256-bit key is derived with
-**HKDF-SHA256**, and the data is encrypted with **ChaCha20-Poly1305** in
+`pqc` encrypts data to a recipient's public key using a **hybrid** of
+**X25519** and **ML-KEM-768** (FIPS 203). A fresh shared secret is established
+with each algorithm for every message and both are combined with
+**HKDF-SHA256**, so the message stays confidential unless *both* X25519 and
+ML-KEM are broken. The data is encrypted with **ChaCha20-Poly1305** in
 authenticated 64 KiB chunks.
 
 > **Warning:** this is an unaudited hobby project. Do not rely on it to protect
@@ -48,6 +50,11 @@ pqc keygen alice
 # wrote alice.sec (keep secret!)
 ```
 
+`keygen` prompts for a passphrase (twice) and stores the secret key encrypted
+with Argon2id + ChaCha20-Poly1305. Pass `--no-passphrase` to store it
+unencrypted, or set `PQC_PASSPHRASE` for non-interactive use. Pass `--pq-only`
+to generate a legacy ML-KEM-only key instead of the hybrid default.
+
 `keygen` never overwrites existing files. The `.sec` file is created with mode
 `0600` on Unix. On Windows it inherits the folder's permissions and `keygen`
 prints a warning: keep it in a folder only you can read, such as your user
@@ -80,8 +87,13 @@ pqc decrypt --key alice.sec msg.enc            # prints to stdout
 ```
 
 Decryption fails if the key is wrong or if the data was corrupted, truncated,
-reordered or tampered with. In that case no further plaintext is written after
-the failing chunk.
+reordered or tampered with. When writing to a file with `-o`, output goes to a
+temporary file that replaces the destination only on success, so a failed
+decryption leaves any existing file untouched. When writing to stdout, chunks
+already verified have been written before a later failure is detected.
+
+A hybrid secret key decrypts hybrid files, and an ML-KEM-only key decrypts
+legacy `PQC1` files; mixing them is rejected.
 
 ## Windows
 
@@ -96,27 +108,37 @@ the failing chunk.
 
 ## Key file format
 
-Keys are single-line text files:
+Keys are single-line text files (hex after the prefix):
 
 | File | Contents |
 | --- | --- |
-| `*.pub` | `pqc-mlkem768-public:` + hex of the encapsulation key |
-| `*.sec` | `pqc-mlkem768-secret:` + hex of the 64-byte ML-KEM seed |
+| `*.pub` (hybrid) | `pqc-x25519-mlkem768-public:` + X25519 public key (32 B) \| ML-KEM encapsulation key |
+| `*.sec` (hybrid) | `pqc-x25519-mlkem768-secret:` + ML-KEM seed (64 B) \| X25519 secret (32 B) |
+| `*.sec` (hybrid, encrypted, default) | `pqc-x25519-mlkem768-secret-argon2id-v1:` + salt (16 B) \| nonce (12 B) \| AEAD(secret) |
+| `*.pub` (ML-KEM only) | `pqc-mlkem768-public:` + encapsulation key |
+| `*.sec` (ML-KEM only) | `pqc-mlkem768-secret:` (or `-secret-argon2id-v1:` when encrypted) + 64-byte seed |
+
+Passphrase encryption uses Argon2id (64 MiB, 3 passes, 1 lane); the key-file
+prefix is bound as AAD.
 
 ## Ciphertext format
 
 ```
-"PQC1" | ML-KEM-768 ciphertext (1088 bytes) | chunk*
+"PQC2" | ephemeral X25519 public key (32 B) | ML-KEM-768 ciphertext (1088 B) | chunk*
+"PQC1" | ML-KEM-768 ciphertext (1088 B) | chunk*                       (legacy)
 ```
 
 - Each chunk is the AEAD encryption of up to 64 KiB of plaintext (plus a 16-byte tag).
-- Key: `HKDF-SHA256(salt = "PQC1", ikm = shared secret, info = "pqc-tool v1 chacha20poly1305 key")`.
+- PQC2 key: `HKDF-SHA256(salt = "PQC2", ikm = ss_mlkem | ss_x25519 | ephemeral_pk | recipient_x25519_pk | mlkem_ct, info = "pqc-tool v2 x25519+mlkem768 chacha20poly1305 key")`.
+  Low-order X25519 points (all-zero shared secret) are rejected.
+- PQC1 key: `HKDF-SHA256(salt = "PQC1", ikm = shared secret, info = "pqc-tool v1 chacha20poly1305 key")`.
 - Nonce: 8-byte big-endian chunk counter, 3 zero bytes, then a 1-byte
   final-chunk flag.
-- The header (magic + KEM ciphertext) is bound to every chunk as AAD.
+- The header (magic + KEM data) is bound to every chunk as AAD.
 - The last chunk is always shorter than a full chunk (possibly empty), so
   dropping trailing chunks is detected, even at a chunk boundary.
 
 ## Dependencies
 
-`ml-kem`, `chacha20poly1305`, `hkdf`, `sha2`, `clap`.
+`ml-kem`, `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`,
+`zeroize`, `getrandom`, `rpassword`, `clap`.
