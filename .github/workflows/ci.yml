@@ -28,13 +28,31 @@ jobs:
 
       - name: Command-line round trip
         shell: bash
+        env:
+          PQC_PASSPHRASE: ci-test-passphrase
         run: |
           set -euo pipefail
           bin=target/release/pqc
           head -c 200000 /dev/urandom > plain.bin
+
+          # hybrid key, passphrase-protected (default)
           "$bin" keygen ci
           "$bin" encrypt --key ci.pub -o plain.bin.enc plain.bin
           "$bin" decrypt --key ci.sec -o roundtrip.bin plain.bin.enc
           cmp plain.bin roundtrip.bin
           "$bin" encrypt --key ci.pub --text "hello" -o msg.enc
           test "$("$bin" decrypt --key ci.sec msg.enc)" = "hello"
+
+          # wrong passphrase must fail and must not create output
+          if PQC_PASSPHRASE=wrong "$bin" decrypt --key ci.sec -o bad.out msg.enc; then
+            echo "decrypt with wrong passphrase unexpectedly succeeded"; exit 1
+          fi
+          test ! -e bad.out
+
+          # unencrypted hybrid key and legacy ML-KEM-only key
+          "$bin" keygen --no-passphrase plain
+          "$bin" encrypt --key plain.pub --text "hi" -o plain.enc
+          test "$("$bin" decrypt --key plain.sec plain.enc)" = "hi"
+          "$bin" keygen --pq-only legacy
+          "$bin" encrypt --key legacy.pub --text "old" -o legacy.enc
+          test "$("$bin" decrypt --key legacy.sec legacy.enc)" = "old"
