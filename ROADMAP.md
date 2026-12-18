@@ -8,7 +8,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [x] Multiple recipients: encrypt one file to several public keys
 - [ ] Key management
   - [ ] Change a key's passphrase
-  - [ ] Print a key fingerprint
+  - [x] Print a key fingerprint
   - [ ] Export the public key from a secret key
 - [x] Stdin/stdout streaming: make piping work cleanly
 

@@ -36,7 +36,7 @@ use clap::{Parser, Subcommand};
 use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
 use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768, Seed};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret as XSecret};
 
 const MAGIC: &[u8; 4] = b"PQC1"; // legacy ML-KEM only
@@ -90,6 +90,11 @@ enum Cmd {
         /// Generate a legacy ML-KEM-only key (no X25519 hybrid)
         #[arg(long)]
         pq_only: bool,
+    },
+    /// Print the fingerprint of a public key, to verify it out of band
+    Fingerprint {
+        /// Public key (.pub)
+        key: PathBuf,
     },
     /// Encrypt a file (or stdin) to a public key
     Encrypt {
@@ -156,6 +161,10 @@ fn run() -> Result<()> {
             encrypt(&pks, &mut r, &mut w)?;
             w.finish()
         }
+        Cmd::Fingerprint { key } => {
+            println!("{}", fingerprint(&read_public(&key)?));
+            Ok(())
+        }
         Cmd::Decrypt { key, input, output } => {
             let sk = read_secret(&key)?;
             let mut r = open_in(input.as_deref())?;
@@ -178,6 +187,29 @@ enum PubKey {
 enum SecKey {
     Pq(DecapsulationKey<MlKem768>),
     Hybrid(DecapsulationKey<MlKem768>, Zeroizing<[u8; X_LEN]>),
+}
+
+/// SHA-256 over the key kind and raw public key bytes, as 8 groups of 8 hex
+/// digits. Two people can compare it to check they hold the same public key.
+fn fingerprint(pk: &PubKey) -> String {
+    let mut h = Sha256::new();
+    match pk {
+        PubKey::Pq(ek) => {
+            h.update(PUB_PREFIX);
+            h.update(ek.to_bytes().as_slice());
+        }
+        PubKey::Hybrid(ek, xpk) => {
+            h.update(HYB_PUB_PREFIX);
+            h.update(xpk);
+            h.update(ek.to_bytes().as_slice());
+        }
+    }
+    hex(&h.finalize())
+        .as_bytes()
+        .chunks(8)
+        .map(|c| std::str::from_utf8(c).expect("hex is ASCII"))
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 fn cipher_from(key: &[u8; 32]) -> ChaCha20Poly1305 {
@@ -674,6 +706,9 @@ fn keygen(name: &Path, no_passphrase: bool, pq_only: bool) -> Result<()> {
         pub_path.display(),
         sec_path.display()
     );
+    if let Ok(pk) = read_public(&pub_path) {
+        eprintln!("fingerprint: {}", fingerprint(&pk));
+    }
     if pass.is_none() {
         eprintln!("warning: secret key is stored UNENCRYPTED");
     }
@@ -1228,5 +1263,32 @@ mod tests {
             ct[4..6].copy_from_slice(&count.to_be_bytes());
             assert!(dec(&sk, &ct).is_err());
         }
+    }
+
+    #[test]
+    fn fingerprints_are_stable_and_distinct() {
+        // Known answers: a change here means existing fingerprints changed.
+        let ek = DecapsulationKey::<MlKem768>::from_seed(Seed::from([0u8; SEED_LEN]))
+            .encapsulation_key()
+            .clone();
+        assert_eq!(
+            fingerprint(&PubKey::Pq(ek.clone())),
+            "c61402e0-667821c7-7d271c91-56e8fb88-af437296-8b113419-28044b6d-a02fc4d9"
+        );
+        assert_eq!(
+            fingerprint(&PubKey::Hybrid(ek, [1u8; X_LEN])),
+            "8eb0c700-21c3850b-7cdcd9b6-35cc3388-dee28f8a-bedf26a8-b57881b8-42c35fc5"
+        );
+
+        let (_, a) = hybrid_pair();
+        let (_, b) = hybrid_pair();
+        let f = fingerprint(&a);
+        assert_eq!(f, fingerprint(&a));
+        assert_ne!(f, fingerprint(&b));
+        assert_eq!(f.len(), 8 * 8 + 7);
+        assert!(
+            f.split('-')
+                .all(|g| g.len() == 8 && g.bytes().all(|c| c.is_ascii_hexdigit()))
+        );
     }
 }

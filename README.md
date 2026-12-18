@@ -34,6 +34,7 @@ run `xattr -d com.apple.quarantine pqc` to allow it.
 pqc keygen alice
 # wrote alice.pub (share this)
 # wrote alice.sec (keep secret!)
+# fingerprint: b35e8e16-362c9e5d-1d42f209-eac13caa-fdfeeaff-f4fffb45-a7c9c144-c90c65d8
 ```
 
 `keygen` prompts for a passphrase (twice) and stores the secret key encrypted
@@ -51,6 +52,19 @@ minimum, so keys created with shorter passphrases keep working.
 `0600` on Unix. On Windows it inherits the folder's permissions and `keygen`
 prints a warning: keep it in a folder only you can read, such as your user
 profile. **Never commit or share the `.sec` file.**
+
+### Verify a key
+
+```sh
+pqc fingerprint alice.pub
+# b35e8e16-362c9e5d-1d42f209-eac13caa-fdfeeaff-f4fffb45-a7c9c144-c90c65d8
+```
+
+A fingerprint is the SHA-256 of the key type and raw public key bytes. Before
+you encrypt to a `.pub` file you received, compare its fingerprint with the one
+the owner tells you over a different channel (a call, a message app): a
+substituted key would have a different fingerprint. It works on public keys
+only.
 
 ### Encrypt
 
