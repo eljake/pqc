@@ -9,6 +9,11 @@
 //! File formats:
 //!   "PQC2" | ephemeral X25519 pk (32 B) | ML-KEM-768 ct (1088 B) | chunk*
 //!   "PQC1" | ML-KEM-768 ct (1088 B) | chunk*          (legacy, ML-KEM only)
+//!   "PQC3" | count (u16 BE) | entry* | chunk*         (several recipients)
+//!     entry = kind (1 = ML-KEM, 2 = hybrid) | [ephemeral X25519 pk] |
+//!             ML-KEM-768 ct | file key wrapped for that recipient (48 B)
+//! A single recipient uses PQC1/PQC2; several use PQC3, where a random file
+//! key encrypts the chunks and is wrapped separately to every recipient.
 //! Each chunk is AEAD(plaintext <= 64 KiB). Nonce = 8-byte big-endian chunk
 //! counter | 3 zero bytes | final-chunk flag. The header is bound as AAD.
 //! The last chunk is always shorter than a full chunk (possibly empty).
@@ -36,6 +41,14 @@ use x25519_dalek::{PublicKey as XPublic, StaticSecret as XSecret};
 
 const MAGIC: &[u8; 4] = b"PQC1"; // legacy ML-KEM only
 const MAGIC2: &[u8; 4] = b"PQC2"; // X25519 + ML-KEM hybrid
+const MAGIC3: &[u8; 4] = b"PQC3"; // several recipients
+const KIND_PQ: u8 = 1;
+const KIND_HYBRID: u8 = 2;
+const MAX_RECIPIENTS: usize = 1000;
+const FILE_KEY_LEN: usize = 32;
+const WRAPPED_KEY_LEN: usize = FILE_KEY_LEN + 16;
+const WRAP_AAD: &[u8] = b"pqc-tool v3 file key";
+const WRAP_NONCE: [u8; 12] = [0xff; 12]; // each wrapping key is single-use
 const X_LEN: usize = 32;
 const KEM_CT_LEN: usize = 1088; // ML-KEM-768 ciphertext
 const CHUNK: usize = 64 * 1024;
@@ -80,9 +93,9 @@ enum Cmd {
     },
     /// Encrypt a file (or stdin) to a public key
     Encrypt {
-        /// Recipient public key (.pub)
-        #[arg(short, long)]
-        key: PathBuf,
+        /// Recipient public key (.pub); repeat for several recipients
+        #[arg(short, long, required = true)]
+        key: Vec<PathBuf>,
         /// Input file (default: stdin)
         input: Option<PathBuf>,
         /// Output file (default: stdout)
@@ -131,13 +144,16 @@ fn run() -> Result<()> {
             output,
             text,
         } => {
-            let pk = read_public(&key)?;
+            let pks = key
+                .iter()
+                .map(|k| read_public(k))
+                .collect::<Result<Vec<_>>>()?;
             let mut r: Box<dyn Read> = match (text, input) {
                 (Some(t), _) => Box::new(io::Cursor::new(t.into_bytes())),
                 (None, i) => open_in(i.as_deref())?,
             };
             let mut w = open_out(output.as_deref(), true, false)?;
-            encrypt(&pk, &mut r, &mut w)?;
+            encrypt(&pks, &mut r, &mut w)?;
             w.finish()
         }
         Cmd::Decrypt { key, input, output } => {
@@ -220,13 +236,13 @@ fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-fn encrypt(pk: &PubKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
-    let (header, cipher) = match pk {
+/// Encapsulate to one recipient. Returns the key kind, the KEM part of the
+/// header (`[ephemeral X25519 pk] | ML-KEM ct`) and the cipher derived from it.
+fn encapsulate(pk: &PubKey) -> Result<(u8, Vec<u8>, ChaCha20Poly1305)> {
+    match pk {
         PubKey::Pq(ek) => {
             let (ct, ss) = ek.encapsulate();
-            let mut header = MAGIC.to_vec();
-            header.extend_from_slice(ct.as_slice());
-            (header, derive_cipher(ss.as_slice()))
+            Ok((KIND_PQ, ct.to_vec(), derive_cipher(ss.as_slice())))
         }
         PubKey::Hybrid(ek, xpk) => {
             let (ct, ss_kem) = ek.encapsulate();
@@ -238,20 +254,95 @@ fn encrypt(pk: &PubKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
             if !ss_x.was_contributory() {
                 return Err("invalid X25519 public key (low-order point)".into());
             }
-            let mut header = MAGIC2.to_vec();
-            header.extend_from_slice(&eph_pk);
-            header.extend_from_slice(ct.as_slice());
-            (
-                header,
-                derive_hybrid_cipher(
-                    ss_kem.as_slice(),
-                    ss_x.as_bytes(),
-                    &eph_pk,
-                    xpk,
-                    ct.as_slice(),
-                ),
-            )
+            let mut part = eph_pk.to_vec();
+            part.extend_from_slice(ct.as_slice());
+            let cipher = derive_hybrid_cipher(
+                ss_kem.as_slice(),
+                ss_x.as_bytes(),
+                &eph_pk,
+                xpk,
+                ct.as_slice(),
+            );
+            Ok((KIND_HYBRID, part, cipher))
         }
+    }
+}
+
+/// Inverse of `encapsulate` for one secret key.
+fn decapsulate(sk: &SecKey, kind: u8, part: &[u8]) -> Result<ChaCha20Poly1305> {
+    match (sk, kind) {
+        (SecKey::Pq(dk), KIND_PQ) => {
+            let ct = Ciphertext::<MlKem768>::try_from(part).map_err(|_| "bad KEM ciphertext")?;
+            Ok(derive_cipher(dk.decapsulate(&ct).as_slice()))
+        }
+        (SecKey::Hybrid(dk, xsk), KIND_HYBRID) => {
+            let eph_pk: [u8; X_LEN] = part[..X_LEN].try_into().expect("slice length");
+            let ct = Ciphertext::<MlKem768>::try_from(&part[X_LEN..])
+                .map_err(|_| "bad KEM ciphertext")?;
+            let xsk = XSecret::from(**xsk);
+            let ss_x = xsk.diffie_hellman(&XPublic::from(eph_pk));
+            if !ss_x.was_contributory() {
+                return Err("invalid ephemeral X25519 key in file".into());
+            }
+            let my_pk = XPublic::from(&xsk).to_bytes();
+            let ss_kem = dk.decapsulate(&ct);
+            Ok(derive_hybrid_cipher(
+                ss_kem.as_slice(),
+                ss_x.as_bytes(),
+                &eph_pk,
+                &my_pk,
+                ct.as_slice(),
+            ))
+        }
+        _ => Err("key type does not match".into()),
+    }
+}
+
+/// Length of the KEM part of a header entry of the given kind.
+fn kem_part_len(kind: u8) -> Option<usize> {
+    match kind {
+        KIND_PQ => Some(KEM_CT_LEN),
+        KIND_HYBRID => Some(X_LEN + KEM_CT_LEN),
+        _ => None,
+    }
+}
+
+/// Encrypt to one or more recipients. A single recipient gets the compact
+/// PQC1/PQC2 format (readable by older versions); several get PQC3, where a
+/// random file key is wrapped separately for each recipient.
+fn encrypt(pks: &[PubKey], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    if pks.is_empty() {
+        return Err("no recipient given".into());
+    }
+    if pks.len() > MAX_RECIPIENTS {
+        return Err(format!("too many recipients (maximum {MAX_RECIPIENTS})").into());
+    }
+    let (header, cipher) = if let [pk] = pks {
+        let (kind, part, cipher) = encapsulate(pk)?;
+        let mut header = if kind == KIND_PQ { MAGIC } else { MAGIC2 }.to_vec();
+        header.extend_from_slice(&part);
+        (header, cipher)
+    } else {
+        let mut fk = Zeroizing::new([0u8; FILE_KEY_LEN]);
+        getrandom::fill(&mut *fk).map_err(|e| e.to_string())?;
+        let mut header = MAGIC3.to_vec();
+        header.extend_from_slice(&(pks.len() as u16).to_be_bytes());
+        for pk in pks {
+            let (kind, part, wrap) = encapsulate(pk)?;
+            let wrapped = wrap
+                .encrypt(
+                    &Nonce::from(WRAP_NONCE),
+                    Payload {
+                        msg: &*fk,
+                        aad: WRAP_AAD,
+                    },
+                )
+                .map_err(|_| "encryption failed")?;
+            header.push(kind);
+            header.extend_from_slice(&part);
+            header.extend_from_slice(&wrapped);
+        }
+        (header, cipher_from(&fk))
     };
     w.write_all(&header)?;
     encrypt_stream(&cipher, &header, r, w)
@@ -291,48 +382,81 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     if read_full(r, &mut magic)? != magic.len() {
         return Err(BAD_HEADER.into());
     }
-    let x_len = if &magic == MAGIC2 {
-        X_LEN
-    } else if &magic == MAGIC {
-        0
+    let mut header = magic.to_vec();
+    let cipher = if &magic == MAGIC3 {
+        let mut count = [0u8; 2];
+        if read_full(r, &mut count)? != count.len() {
+            return Err(BAD_HEADER.into());
+        }
+        header.extend_from_slice(&count);
+        let count = u16::from_be_bytes(count) as usize;
+        if count == 0 || count > MAX_RECIPIENTS {
+            return Err(BAD_HEADER.into());
+        }
+        // Read every entry (the whole header is authenticated); open the first
+        // one that is addressed to this key.
+        let mut found = None;
+        for _ in 0..count {
+            let mut kind = [0u8; 1];
+            if read_full(r, &mut kind)? != 1 {
+                return Err(BAD_HEADER.into());
+            }
+            let kind = kind[0];
+            let part_len = kem_part_len(kind).ok_or(BAD_HEADER)?;
+            let start = header.len() + 1;
+            header.push(kind);
+            header.resize(start + part_len + WRAPPED_KEY_LEN, 0);
+            if read_full(r, &mut header[start..])? != part_len + WRAPPED_KEY_LEN {
+                return Err(BAD_HEADER.into());
+            }
+            if found.is_some() {
+                continue;
+            }
+            let Ok(wrap) = decapsulate(sk, kind, &header[start..start + part_len]) else {
+                continue;
+            };
+            let wrapped = &header[start + part_len..];
+            if let Ok(fk) = wrap.decrypt(
+                &Nonce::from(WRAP_NONCE),
+                Payload {
+                    msg: wrapped,
+                    aad: WRAP_AAD,
+                },
+            ) {
+                let fk = Zeroizing::new(fk);
+                let fk: &[u8; FILE_KEY_LEN] =
+                    (&fk[..]).try_into().map_err(|_| "bad file key length")?;
+                found = Some(cipher_from(fk));
+            }
+        }
+        found.ok_or("this secret key is not one of the recipients of this file")?
+    } else if &magic == MAGIC || &magic == MAGIC2 {
+        let kind = if &magic == MAGIC {
+            KIND_PQ
+        } else {
+            KIND_HYBRID
+        };
+        match (sk, kind) {
+            (SecKey::Pq(_), KIND_HYBRID) => {
+                return Err(
+                    "file is encrypted to a hybrid key; this secret key is ML-KEM only".into(),
+                );
+            }
+            (SecKey::Hybrid(..), KIND_PQ) => {
+                return Err(
+                    "file is a legacy ML-KEM-only file; use the matching ML-KEM-only key".into(),
+                );
+            }
+            _ => {}
+        }
+        let part_len = kem_part_len(kind).expect("known kind");
+        header.resize(4 + part_len, 0);
+        if read_full(r, &mut header[4..])? != part_len {
+            return Err(BAD_HEADER.into());
+        }
+        decapsulate(sk, kind, &header[4..])?
     } else {
         return Err(BAD_HEADER.into());
-    };
-    let mut header = magic.to_vec();
-    header.resize(4 + x_len + KEM_CT_LEN, 0);
-    if read_full(r, &mut header[4..])? != header.len() - 4 {
-        return Err(BAD_HEADER.into());
-    }
-    let kem_ct =
-        Ciphertext::<MlKem768>::try_from(&header[4 + x_len..]).map_err(|_| "bad KEM ciphertext")?;
-
-    let cipher = match (sk, &magic) {
-        (SecKey::Pq(dk), m) if m == MAGIC => derive_cipher(dk.decapsulate(&kem_ct).as_slice()),
-        (SecKey::Hybrid(dk, xsk), m) if m == MAGIC2 => {
-            let eph_pk: [u8; X_LEN] = header[4..4 + X_LEN].try_into().expect("slice length");
-            let xsk = XSecret::from(**xsk);
-            let ss_x = xsk.diffie_hellman(&XPublic::from(eph_pk));
-            if !ss_x.was_contributory() {
-                return Err("invalid ephemeral X25519 key in file".into());
-            }
-            let my_pk = XPublic::from(&xsk).to_bytes();
-            let ss_kem = dk.decapsulate(&kem_ct);
-            derive_hybrid_cipher(
-                ss_kem.as_slice(),
-                ss_x.as_bytes(),
-                &eph_pk,
-                &my_pk,
-                kem_ct.as_slice(),
-            )
-        }
-        (SecKey::Pq(_), _) => {
-            return Err("file is encrypted to a hybrid key; this secret key is ML-KEM only".into());
-        }
-        (SecKey::Hybrid(..), _) => {
-            return Err(
-                "file is a legacy ML-KEM-only file; use the matching ML-KEM-only key".into(),
-            );
-        }
     };
     decrypt_stream(&cipher, &header, r, w)
 }
@@ -771,7 +895,7 @@ mod tests {
 
     fn enc(pk: &PubKey, data: &[u8]) -> Vec<u8> {
         let mut ct = Vec::new();
-        encrypt(pk, &mut &data[..], &mut ct).unwrap();
+        encrypt(std::slice::from_ref(pk), &mut &data[..], &mut ct).unwrap();
         ct
     }
 
@@ -855,7 +979,14 @@ mod tests {
     fn rejects_low_order_x25519_keys() {
         let (_, ek) = MlKem768::generate_keypair();
         let mut out = Vec::new();
-        assert!(encrypt(&PubKey::Hybrid(ek, [0u8; X_LEN]), &mut &b"x"[..], &mut out).is_err());
+        assert!(
+            encrypt(
+                &[PubKey::Hybrid(ek, [0u8; X_LEN])],
+                &mut &b"x"[..],
+                &mut out
+            )
+            .is_err()
+        );
 
         let (sk, pk) = hybrid_pair();
         let mut ct = enc(&pk, b"x");
@@ -1000,5 +1131,102 @@ mod tests {
             assert!(read_public(&sec_path).is_err());
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn enc_many(pks: &[PubKey], data: &[u8]) -> Vec<u8> {
+        let mut ct = Vec::new();
+        encrypt(pks, &mut &data[..], &mut ct).unwrap();
+        ct
+    }
+
+    #[test]
+    fn single_recipient_keeps_compact_format() {
+        let (_, pk) = pq_pair();
+        assert_eq!(&enc(&pk, b"x")[..4], MAGIC);
+        let (_, pk) = hybrid_pair();
+        assert_eq!(&enc(&pk, b"x")[..4], MAGIC2);
+    }
+
+    #[test]
+    fn multiple_recipients_can_each_decrypt() {
+        let pairs = [pq_pair(), hybrid_pair(), hybrid_pair(), pq_pair()];
+        let pks: Vec<PubKey> = pairs
+            .iter()
+            .map(|(_, pk)| match pk {
+                PubKey::Pq(ek) => PubKey::Pq(ek.clone()),
+                PubKey::Hybrid(ek, x) => PubKey::Hybrid(ek.clone(), *x),
+            })
+            .collect();
+        for n in [0, 1, CHUNK, 2 * CHUNK + 9] {
+            let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            let ct = enc_many(&pks, &data);
+            assert_eq!(&ct[..4], MAGIC3);
+            for (sk, _) in &pairs {
+                assert_eq!(dec(sk, &ct).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn non_recipients_cannot_decrypt_multi_recipient_files() {
+        let (_, pk1) = hybrid_pair();
+        let (_, pk2) = pq_pair();
+        let ct = enc_many(&[pk1, pk2], b"secret");
+        for (outsider, _) in [hybrid_pair(), pq_pair()] {
+            let err = dec(&outsider, &ct).unwrap_err().to_string();
+            assert!(err.contains("not one of the recipients"), "{err}");
+        }
+    }
+
+    #[test]
+    fn multi_recipient_tamper_and_truncation_are_detected() {
+        let (sk1, pk1) = hybrid_pair();
+        let (sk2, pk2) = pq_pair();
+        let ct = enc_many(&[pk1, pk2], &vec![5u8; CHUNK + 3]);
+        // header: magic, count, hybrid entry, pq entry
+        let entry1 = 1 + X_LEN + KEM_CT_LEN + WRAPPED_KEY_LEN;
+        let entry2 = 1 + KEM_CT_LEN + WRAPPED_KEY_LEN;
+        let hdr = 6 + entry1 + entry2;
+        assert!(dec(&sk1, &ct).is_ok() && dec(&sk2, &ct).is_ok());
+        // Any header byte (even recipient 2's entry, seen by recipient 1) and
+        // any body byte must be authenticated for both recipients.
+        for pos in [
+            0,
+            4,
+            5,
+            6,
+            6 + 10,
+            6 + entry1 - 1,
+            6 + entry1 + 1,
+            hdr - 1,
+            hdr + 10,
+            ct.len() - 1,
+        ] {
+            let mut t = ct.clone();
+            t[pos] ^= 1;
+            assert!(
+                dec(&sk1, &t).is_err(),
+                "recipient 1: tamper at {pos} undetected"
+            );
+            assert!(
+                dec(&sk2, &t).is_err(),
+                "recipient 2: tamper at {pos} undetected"
+            );
+        }
+        assert!(dec(&sk1, &ct[..ct.len() - 1]).is_err());
+        assert!(dec(&sk2, &ct[..hdr + CHUNK + 16]).is_err()); // final chunk dropped
+        assert!(dec(&sk1, &ct[..hdr - 1]).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_recipient_counts() {
+        let (sk, pk) = pq_pair();
+        let mut out = Vec::new();
+        assert!(encrypt(&[], &mut &b"x"[..], &mut out).is_err());
+        let mut ct = enc_many(&[pk, pq_pair().1], b"x");
+        for count in [0u16, MAX_RECIPIENTS as u16 + 1, u16::MAX] {
+            ct[4..6].copy_from_slice(&count.to_be_bytes());
+            assert!(dec(&sk, &ct).is_err());
+        }
     }
 }

@@ -5,7 +5,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 ## Features
 
 - [ ] Signatures: sign and verify files (e.g. ML-DSA)
-- [ ] Multiple recipients: encrypt one file to several public keys
+- [x] Multiple recipients: encrypt one file to several public keys
 - [ ] Key management
   - [ ] Change a key's passphrase
   - [ ] Print a key fingerprint

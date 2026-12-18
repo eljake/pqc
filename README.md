@@ -59,14 +59,23 @@ pqc encrypt --key alice.pub -o notes.txt.enc notes.txt   # file to file
 pqc encrypt --key alice.pub notes.txt > notes.txt.enc    # file to stdout
 echo "hello" | pqc encrypt --key alice.pub -o msg.enc    # stdin
 pqc encrypt --key alice.pub --text "hello" -o msg.enc    # literal text
+
+# several recipients: any one of them can decrypt
+pqc encrypt -k alice.pub -k bob.pub -o notes.txt.enc notes.txt
 ```
 
 | Option | Description |
 | --- | --- |
-| `-k, --key <PUB>` | Recipient public key (required) |
+| `-k, --key <PUB>` | Recipient public key (required; repeat for several recipients, up to 1000) |
 | `-o, --output <FILE>` | Output file (default: stdout; `-` means stdout) |
 | `-t, --text <TEXT>` | Encrypt this text instead of a file or stdin |
 | `[INPUT]` | Input file (default: stdin; `-` means stdin) |
+
+With several `-k` options each recipient decrypts with their own secret key, and
+hybrid and ML-KEM-only keys can be mixed. Every recipient adds about 1.2 KB to
+the file. Recipients are not hidden: anyone can count them and see their key type.
+A file for a single recipient uses the compact format that older versions read;
+a file for several recipients needs this version or newer.
 
 Ciphertext is binary. `pqc` refuses to write it to a terminal, so use `-o` or a
 redirect.
@@ -123,7 +132,19 @@ prefix is bound as AAD. Keys created by earlier releases use the `-v1:` prefix
 ```
 "PQC2" | ephemeral X25519 public key (32 B) | ML-KEM-768 ciphertext (1088 B) | chunk*
 "PQC1" | ML-KEM-768 ciphertext (1088 B) | chunk*                       (legacy)
+"PQC3" | recipient count (u16, big-endian) | entry* | chunk*           (several recipients)
+
+entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B), hybrid only]
+        | ML-KEM-768 ciphertext (1088 B) | wrapped file key (32 B + 16 B tag)
 ```
+
+- PQC3: a random 32-byte file key encrypts the chunks. For each recipient the key
+  is derived exactly as for PQC1/PQC2 (a fresh encapsulation per recipient) and
+  used once to wrap the file key (ChaCha20-Poly1305, fixed nonce, AAD
+  `"pqc-tool v3 file key"`). A recipient tries the entries that match their key type.
+  The whole header, including every entry, is bound to each chunk as AAD, so
+  changing, adding or removing a recipient entry is detected. Files with one
+  recipient use PQC1/PQC2.
 
 - Each chunk is the AEAD encryption of up to 64 KiB of plaintext (plus a 16-byte tag).
 - PQC2 key: `HKDF-SHA256(salt = "PQC2", ikm = ss_mlkem | ss_x25519 | ephemeral_pk | recipient_x25519_pk | mlkem_ct, info = "pqc-tool v2 x25519+mlkem768 chacha20poly1305 key")`.

@@ -67,6 +67,20 @@ jobs:
           fi
           test ! -e bad.out
 
+          # several recipients (hybrid and ML-KEM-only), unencrypted keys
+          "$bin" keygen --no-passphrase m1
+          "$bin" keygen --no-passphrase --pq-only m2
+          "$bin" keygen --no-passphrase outsider
+          "$bin" encrypt -k m1.pub -k m2.pub -o multi.enc plain.bin
+          "$bin" decrypt --key m1.sec -o m1.out multi.enc
+          "$bin" decrypt --key m2.sec -o m2.out multi.enc
+          cmp plain.bin m1.out
+          cmp plain.bin m2.out
+          if "$bin" decrypt --key outsider.sec -o bad2.out multi.enc; then
+            echo "decrypt by a non-recipient unexpectedly succeeded"; exit 1
+          fi
+          test ! -e bad2.out
+
           # unencrypted hybrid key and legacy ML-KEM-only key
           "$bin" keygen --no-passphrase plain
           "$bin" encrypt --key plain.pub --text "hi" -o plain.enc
