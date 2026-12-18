@@ -791,4 +791,55 @@ mod tests {
         // 12 multi-byte chars: accepted.
         assert!(check_new_passphrase(&"å".repeat(MIN_PASSPHRASE_CHARS)).is_ok());
     }
+
+    #[test]
+    fn roundtrips_varied_data() {
+        // Constant bytes can't reveal reordered or swapped chunks; use a
+        // pattern that differs from chunk to chunk (251 is prime, so it
+        // doesn't divide CHUNK).
+        for (sk, pk) in [pq_pair(), hybrid_pair()] {
+            for n in SIZES {
+                let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+                assert_eq!(dec(&sk, &enc(&pk, &data)).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_swapped_chunks() {
+        for (sk, pk) in [pq_pair(), hybrid_pair()] {
+            let data: Vec<u8> = (0..3 * CHUNK).map(|i| (i % 251) as u8).collect();
+            let ct = enc(&pk, &data);
+            let hdr = ct.len() - 3 * (CHUNK + TAG) - TAG; // last chunk is an empty chunk's tag
+            let (a, b) = (hdr, hdr + CHUNK + TAG);
+            let mut t = ct.clone();
+            let first = ct[a..a + CHUNK + TAG].to_vec();
+            t[a..a + CHUNK + TAG].copy_from_slice(&ct[b..b + CHUNK + TAG]);
+            t[b..b + CHUNK + TAG].copy_from_slice(&first);
+            assert!(dec(&sk, &t).is_err());
+        }
+    }
+
+    #[test]
+    fn roundtrips_through_key_files() {
+        let dir = std::env::temp_dir().join(format!("pqc-keyfiles-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for pq_only in [false, true] {
+            let name = dir.join(if pq_only { "pq" } else { "hybrid" });
+            keygen(&name, true, pq_only).unwrap();
+            let (pub_path, sec_path) = (dir.join(format!("{}.pub", name.display())), dir.join(format!("{}.sec", name.display())));
+
+            let pk = read_public(&pub_path).unwrap();
+            let sk = read_secret(&sec_path).unwrap();
+            let data: Vec<u8> = (0..CHUNK + 123).map(|i| (i % 251) as u8).collect();
+            assert_eq!(dec(&sk, &enc(&pk, &data)).unwrap(), data);
+
+            // keygen must never overwrite an existing key
+            assert!(keygen(&name, true, pq_only).is_err());
+            // a public key file is not a secret key file, and vice versa
+            assert!(read_secret(&pub_path).is_err());
+            assert!(read_public(&sec_path).is_err());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

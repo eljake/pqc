@@ -14,7 +14,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 
 ## Quality
 
-- [ ] Round-trip tests
+- [x] Round-trip tests
 - [ ] Tamper and truncation tests
 - [ ] CI with GitHub Actions
 
