@@ -107,7 +107,13 @@ enum Cmd {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("error: {e}");
+        // The reader closed the pipe (e.g. `pqc decrypt ... | head`): not worth reporting.
+        let closed = e
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe);
+        if !closed {
+            eprintln!("error: {e}");
+        }
         std::process::exit(1);
     }
 }
@@ -395,6 +401,16 @@ fn check_new_passphrase(p: &str) -> Result<()> {
 /// `confirm` is true when creating a new key: the passphrase is then confirmed
 /// and checked against the minimum length. Unlocking an existing key skips the
 /// length check so older keys with shorter passphrases still work.
+/// Prompt on the terminal; without one (e.g. in a script) point at PQC_PASSPHRASE.
+fn prompt(msg: &str) -> Result<String> {
+    rpassword::prompt_password(msg).map_err(|e| {
+        format!(
+            "cannot prompt for a passphrase ({e}); set PQC_PASSPHRASE when there is no terminal"
+        )
+        .into()
+    })
+}
+
 fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
     if let Ok(p) = std::env::var("PQC_PASSPHRASE") {
         let p = Zeroizing::new(p);
@@ -403,9 +419,9 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
         }
         return Ok(p);
     }
-    let p = Zeroizing::new(rpassword::prompt_password("Passphrase: ")?);
+    let p = Zeroizing::new(prompt("Passphrase: ")?);
     if confirm {
-        let again = Zeroizing::new(rpassword::prompt_password("Repeat passphrase: ")?);
+        let again = Zeroizing::new(prompt("Repeat passphrase: ")?);
         if *p != *again {
             return Err("passphrases do not match".into());
         }

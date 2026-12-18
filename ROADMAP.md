@@ -10,7 +10,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
   - [ ] Change a key's passphrase
   - [ ] Print a key fingerprint
   - [ ] Export the public key from a secret key
-- [ ] Stdin/stdout streaming: make piping work cleanly
+- [x] Stdin/stdout streaming: make piping work cleanly
 
 ## Quality
 
