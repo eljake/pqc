@@ -53,6 +53,21 @@ minimum, so keys created with shorter passphrases keep working.
 prints a warning: keep it in a folder only you can read, such as your user
 profile. **Never commit or share the `.sec` file.**
 
+### Change a key's passphrase
+
+```sh
+pqc passwd alice.sec                  # asks for the current, then the new passphrase
+pqc passwd --no-passphrase alice.sec  # remove the passphrase (not recommended)
+```
+
+`passwd` rewrites the `.sec` file in place. It checks that the new file decrypts
+back to the same key before replacing the old one, so a failure leaves the key
+untouched. The public key and fingerprint do not change, and files already
+encrypted to the key stay readable. Keys stored with an older passphrase format
+are upgraded to the current one. On an unencrypted key it adds a passphrase.
+For non-interactive use, set `PQC_PASSPHRASE` (current) and
+`PQC_NEW_PASSPHRASE` (new). The same minimum length applies to the new passphrase.
+
 ### Verify a key
 
 ```sh

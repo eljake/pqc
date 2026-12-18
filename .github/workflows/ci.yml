@@ -67,6 +67,13 @@ jobs:
           fi
           test ! -e bad.out
 
+          # change the passphrase: old fails, new works, files stay readable
+          PQC_NEW_PASSPHRASE=another-test-passphrase "$bin" passwd ci.sec
+          if "$bin" decrypt --key ci.sec msg.enc; then
+            echo "old passphrase still works after passwd"; exit 1
+          fi
+          test "$(PQC_PASSPHRASE=another-test-passphrase "$bin" decrypt --key ci.sec msg.enc)" = "hello"
+
           # several recipients (hybrid and ML-KEM-only), unencrypted keys
           "$bin" keygen --no-passphrase m1
           "$bin" keygen --no-passphrase --pq-only m2

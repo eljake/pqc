@@ -7,7 +7,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [ ] Signatures: sign and verify files (e.g. ML-DSA)
 - [x] Multiple recipients: encrypt one file to several public keys
 - [ ] Key management
-  - [ ] Change a key's passphrase
+  - [x] Change a key's passphrase
   - [x] Print a key fingerprint
   - [ ] Export the public key from a secret key
 - [x] Stdin/stdout streaming: make piping work cleanly

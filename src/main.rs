@@ -91,6 +91,14 @@ enum Cmd {
         #[arg(long)]
         pq_only: bool,
     },
+    /// Change (or remove) the passphrase of a secret key
+    Passwd {
+        /// Secret key (.sec), rewritten in place
+        key: PathBuf,
+        /// Store the key unencrypted instead of under a new passphrase (not recommended)
+        #[arg(long)]
+        no_passphrase: bool,
+    },
     /// Print the fingerprint of a public key, to verify it out of band
     Fingerprint {
         /// Public key (.pub)
@@ -160,6 +168,20 @@ fn run() -> Result<()> {
             let mut w = open_out(output.as_deref(), true, false)?;
             encrypt(&pks, &mut r, &mut w)?;
             w.finish()
+        }
+        Cmd::Passwd { key, no_passphrase } => {
+            let ask_new = || {
+                read_passphrase(
+                    "PQC_NEW_PASSPHRASE",
+                    "New passphrase: ",
+                    Some("Repeat new passphrase: "),
+                )
+            };
+            change_passphrase(
+                &key,
+                || passphrase(false),
+                (!no_passphrase).then_some(&ask_new as &dyn Fn() -> Result<Zeroizing<String>>),
+            )
         }
         Cmd::Fingerprint { key } => {
             println!("{}", fingerprint(&read_public(&key)?));
@@ -557,27 +579,36 @@ fn check_new_passphrase(p: &str) -> Result<()> {
 /// `confirm` is true when creating a new key: the passphrase is then confirmed
 /// and checked against the minimum length. Unlocking an existing key skips the
 /// length check so older keys with shorter passphrases still work.
-/// Prompt on the terminal; without one (e.g. in a script) point at PQC_PASSPHRASE.
-fn prompt(msg: &str) -> Result<String> {
+/// Prompt on the terminal; without one (e.g. in a script) point at the
+/// environment variable that supplies the passphrase instead.
+fn prompt(msg: &str, env: &str) -> Result<String> {
     rpassword::prompt_password(msg).map_err(|e| {
-        format!(
-            "cannot prompt for a passphrase ({e}); set PQC_PASSPHRASE when there is no terminal"
-        )
-        .into()
+        format!("cannot prompt for a passphrase ({e}); set {env} when there is no terminal").into()
     })
 }
 
 fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
-    if let Ok(p) = std::env::var("PQC_PASSPHRASE") {
+    read_passphrase(
+        "PQC_PASSPHRASE",
+        "Passphrase: ",
+        confirm.then_some("Repeat passphrase: "),
+    )
+}
+
+/// Read a passphrase from the environment variable `env`, or prompt for it.
+/// With `repeat` set it is a new passphrase: it is asked for twice and must
+/// meet the minimum length.
+fn read_passphrase(env: &str, ask: &str, repeat: Option<&str>) -> Result<Zeroizing<String>> {
+    if let Ok(p) = std::env::var(env) {
         let p = Zeroizing::new(p);
-        if confirm {
+        if repeat.is_some() {
             check_new_passphrase(&p)?;
         }
         return Ok(p);
     }
-    let p = Zeroizing::new(prompt("Passphrase: ")?);
-    if confirm {
-        let again = Zeroizing::new(prompt("Repeat passphrase: ")?);
+    let p = Zeroizing::new(prompt(ask, env)?);
+    if let Some(again_msg) = repeat {
+        let again = Zeroizing::new(prompt(again_msg, env)?);
         if *p != *again {
             return Err("passphrases do not match".into());
         }
@@ -774,6 +805,24 @@ fn read_public(path: &Path) -> Result<PubKey> {
 }
 
 fn read_secret(path: &Path) -> Result<SecKey> {
+    let (hybrid, bytes) = read_secret_bytes(path, || passphrase(false))?;
+    if hybrid {
+        let xs: [u8; X_LEN] = bytes[SEED_LEN..].try_into().expect("slice length");
+        Ok(SecKey::Hybrid(
+            parse_seed(&bytes[..SEED_LEN])?,
+            Zeroizing::new(xs),
+        ))
+    } else {
+        Ok(SecKey::Pq(parse_seed(&bytes)?))
+    }
+}
+
+/// Read a secret key file and return whether it is a hybrid key plus its raw
+/// secret bytes. `ask` supplies the passphrase if the file is encrypted.
+fn read_secret_bytes(
+    path: &Path,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<(bool, Zeroizing<Vec<u8>>)> {
     let s = read_key_file(path)?;
     let s = s.trim();
     let enc_hyb = [HYB_SEC_ENC_PREFIX, HYB_SEC_ENC_PREFIX_V1]
@@ -786,14 +835,11 @@ fn read_secret(path: &Path) -> Result<SecKey> {
         let b = &s[prefix.len()..];
         (
             true,
-            unwrap_secret(prefix, &unhex(b)?, &passphrase(false)?, SEED_LEN + X_LEN)?,
+            unwrap_secret(prefix, &unhex(b)?, &ask()?, SEED_LEN + X_LEN)?,
         )
     } else if let Some(prefix) = enc_pq {
         let b = &s[prefix.len()..];
-        (
-            false,
-            unwrap_secret(prefix, &unhex(b)?, &passphrase(false)?, SEED_LEN)?,
-        )
+        (false, unwrap_secret(prefix, &unhex(b)?, &ask()?, SEED_LEN)?)
     } else if let Some(b) = s.strip_prefix(HYB_SEC_PREFIX) {
         (true, Zeroizing::new(unhex(b)?))
     } else if let Some(b) = s.strip_prefix(SEC_PREFIX) {
@@ -801,18 +847,52 @@ fn read_secret(path: &Path) -> Result<SecKey> {
     } else {
         return Err(format!("{}: not a valid secret key file", path.display()).into());
     };
-    if hybrid {
-        if bytes.len() != SEED_LEN + X_LEN {
-            return Err("secret key has wrong length".into());
-        }
-        let xs: [u8; X_LEN] = bytes[SEED_LEN..].try_into().expect("slice length");
-        Ok(SecKey::Hybrid(
-            parse_seed(&bytes[..SEED_LEN])?,
-            Zeroizing::new(xs),
-        ))
-    } else {
-        Ok(SecKey::Pq(parse_seed(&bytes)?))
+    let want = if hybrid { SEED_LEN + X_LEN } else { SEED_LEN };
+    if bytes.len() != want {
+        return Err("secret key has wrong length".into());
     }
+    Ok((hybrid, bytes))
+}
+
+/// Re-encrypt a secret key file under a new passphrase (`ask_new` is `Some`),
+/// or store it unencrypted (`None`). The old file stays intact until the new
+/// one has been written and checked to decrypt back to the same key.
+fn change_passphrase(
+    path: &Path,
+    ask_old: impl FnOnce() -> Result<Zeroizing<String>>,
+    ask_new: Option<&dyn Fn() -> Result<Zeroizing<String>>>,
+) -> Result<()> {
+    let (hybrid, bytes) = read_secret_bytes(path, ask_old)?;
+    let text = match ask_new {
+        Some(ask_new) => {
+            let pass = ask_new()?;
+            check_new_passphrase(&pass)?;
+            let prefix = if hybrid {
+                HYB_SEC_ENC_PREFIX
+            } else {
+                SEC_ENC_PREFIX
+            };
+            let text = Zeroizing::new(wrap_secret(prefix, &bytes, &pass)?);
+            let blob = unhex(text.trim().strip_prefix(prefix).ok_or("internal error")?)?;
+            let back = unwrap_secret(prefix, &blob, &pass, bytes.len())?;
+            if *back != *bytes {
+                return Err("internal error: re-encrypted key does not match".into());
+            }
+            text
+        }
+        None => {
+            let prefix = if hybrid { HYB_SEC_PREFIX } else { SEC_PREFIX };
+            Zeroizing::new(format!("{prefix}{}\n", hex(&bytes)))
+        }
+    };
+    let mut w = open_out(Some(path), false, true)?;
+    w.write_all(text.as_bytes())?;
+    w.finish()?;
+    if ask_new.is_none() {
+        eprintln!("warning: secret key is now stored UNENCRYPTED");
+    }
+    eprintln!("updated {}", path.display());
+    Ok(())
 }
 
 // ---------- io ----------
@@ -1290,5 +1370,73 @@ mod tests {
             f.split('-')
                 .all(|g| g.len() == 8 && g.bytes().all(|c| c.is_ascii_hexdigit()))
         );
+    }
+
+    #[test]
+    fn changing_passphrase_keeps_the_key() {
+        let dir = std::env::temp_dir().join(format!("pqc-passwd-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pw = |p: &'static str| move || Ok(Zeroizing::new(p.to_string()));
+        let never = || -> Result<Zeroizing<String>> { panic!("must not ask for a passphrase") };
+
+        for hybrid in [true, false] {
+            let secret = vec![
+                if hybrid { 7u8 } else { 5u8 };
+                if hybrid { SEED_LEN + X_LEN } else { SEED_LEN }
+            ];
+            let prefix = if hybrid {
+                HYB_SEC_ENC_PREFIX
+            } else {
+                SEC_ENC_PREFIX
+            };
+            let path = dir.join(if hybrid { "h.sec" } else { "q.sec" });
+            fs::write(
+                &path,
+                wrap_secret(prefix, &secret, "old-passphrase-1").unwrap(),
+            )
+            .unwrap();
+            let before = fs::read(&path).unwrap();
+            let read =
+                |p: &'static str| read_secret_bytes(&path, pw(p)).map(|(h, b)| (h, b.to_vec()));
+
+            // wrong current passphrase, or a too-short new one: file untouched
+            assert!(change_passphrase(&path, pw("wrong"), Some(&pw("new-passphrase-22"))).is_err());
+            assert!(change_passphrase(&path, pw("old-passphrase-1"), Some(&pw("short"))).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+
+            change_passphrase(
+                &path,
+                pw("old-passphrase-1"),
+                Some(&pw("new-passphrase-22")),
+            )
+            .unwrap();
+            assert_ne!(fs::read(&path).unwrap(), before);
+            assert!(read("old-passphrase-1").is_err());
+            assert_eq!(read("new-passphrase-22").unwrap(), (hybrid, secret.clone()));
+
+            if hybrid {
+                // remove the passphrase, then add one again
+                change_passphrase(&path, pw("new-passphrase-22"), None).unwrap();
+                assert!(
+                    fs::read_to_string(&path)
+                        .unwrap()
+                        .starts_with(HYB_SEC_PREFIX)
+                );
+                assert_eq!(read_secret_bytes(&path, never).unwrap().1.to_vec(), secret);
+                change_passphrase(&path, never, Some(&pw("third-passphrase-3"))).unwrap();
+                assert_eq!(read("third-passphrase-3").unwrap(), (true, secret.clone()));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+            }
+        }
+        // only the two key files remain: no temp files left behind
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
