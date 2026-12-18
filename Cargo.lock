@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "pqc"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
