@@ -749,4 +749,23 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"new");
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn new_passphrase_length_is_enforced() {
+        assert!(check_new_passphrase("").is_err());
+        assert!(check_new_passphrase("short").is_err());
+        let eleven = "a".repeat(MIN_PASSPHRASE_CHARS - 1);
+        assert!(check_new_passphrase(&eleven).is_err());
+        let twelve = "a".repeat(MIN_PASSPHRASE_CHARS);
+        assert!(check_new_passphrase(&twelve).is_ok());
+        assert!(check_new_passphrase("correct horse battery staple").is_ok());
+    }
+
+    #[test]
+    fn passphrase_length_counts_chars_not_bytes() {
+        // 6 chars but 12 bytes: must be rejected.
+        assert!(check_new_passphrase("åååååå").is_err());
+        // 12 multi-byte chars: accepted.
+        assert!(check_new_passphrase(&"å".repeat(MIN_PASSPHRASE_CHARS)).is_ok());
+    }
 }
