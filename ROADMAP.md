@@ -16,11 +16,11 @@ Ideas for future versions of pqc. Not commitments, just a list.
 
 - [x] Round-trip tests
 - [ ] Tamper and truncation tests
-- [ ] CI with GitHub Actions
+- [x] CI with GitHub Actions
 
 ## Distribution
 
-- [ ] Prebuilt binaries per platform
+- [x] Prebuilt binaries per platform
 - [ ] Publish to crates.io
 
 ## Format
