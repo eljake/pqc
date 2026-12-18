@@ -42,13 +42,18 @@ const CHUNK: usize = 64 * 1024;
 const TAG: usize = 16;
 const PUB_PREFIX: &str = "pqc-mlkem768-public:";
 const SEC_PREFIX: &str = "pqc-mlkem768-secret:";
-const SEC_ENC_PREFIX: &str = "pqc-mlkem768-secret-argon2id-v1:";
+// Encrypted secret-key prefixes. The version fixes the Argon2id memory cost
+// (the parameters are not stored in the file): v1 = 64 MiB, v2 = 256 MiB.
+// New keys use v2; v1 is read-only for keys created by earlier releases.
+const SEC_ENC_PREFIX_V1: &str = "pqc-mlkem768-secret-argon2id-v1:";
+const SEC_ENC_PREFIX: &str = "pqc-mlkem768-secret-argon2id-v2:";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const SEED_LEN: usize = 64;
 const HYB_PUB_PREFIX: &str = "pqc-x25519-mlkem768-public:";
 const HYB_SEC_PREFIX: &str = "pqc-x25519-mlkem768-secret:";
-const HYB_SEC_ENC_PREFIX: &str = "pqc-x25519-mlkem768-secret-argon2id-v1:";
+const HYB_SEC_ENC_PREFIX_V1: &str = "pqc-x25519-mlkem768-secret-argon2id-v1:";
+const HYB_SEC_ENC_PREFIX: &str = "pqc-x25519-mlkem768-secret-argon2id-v2:";
 const HYBRID_INFO: &[u8] = b"pqc-tool v2 x25519+mlkem768 chacha20poly1305 key";
 const HKDF_INFO: &[u8] = b"pqc-tool v1 chacha20poly1305 key";
 
@@ -350,8 +355,19 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
     Ok(p)
 }
 
-fn wrapping_cipher(pass: &str, salt: &[u8]) -> Result<ChaCha20Poly1305> {
-    let params = Params::new(64 * 1024, 3, 1, Some(32)).map_err(|e| e.to_string())?;
+/// Argon2id memory cost in KiB for an encrypted-key prefix.
+fn argon_mem_kib(prefix: &str) -> Result<u32> {
+    if prefix.ends_with("-v2:") {
+        Ok(256 * 1024)
+    } else if prefix.ends_with("-v1:") {
+        Ok(64 * 1024)
+    } else {
+        Err("unknown key encryption version".into())
+    }
+}
+
+fn wrapping_cipher(prefix: &str, pass: &str, salt: &[u8]) -> Result<ChaCha20Poly1305> {
+    let params = Params::new(argon_mem_kib(prefix)?, 3, 1, Some(32)).map_err(|e| e.to_string())?;
     let mut key = Zeroizing::new([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(pass.as_bytes(), salt, &mut *key)
@@ -364,7 +380,7 @@ fn wrap_secret(prefix: &str, secret: &[u8], pass: &str) -> Result<String> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    let ct = wrapping_cipher(pass, &salt)?
+    let ct = wrapping_cipher(prefix, pass, &salt)?
         .encrypt(&Nonce::from(nonce), Payload { msg: secret, aad: prefix.as_bytes() })
         .map_err(|_| "key encryption failed")?;
     let mut blob = salt.to_vec();
@@ -380,7 +396,7 @@ fn unwrap_secret(prefix: &str, blob: &[u8], pass: &str, secret_len: usize) -> Re
     let (salt, rest) = blob.split_at(SALT_LEN);
     let (nonce, ct) = rest.split_at(NONCE_LEN);
     let nonce = Nonce::try_from(nonce).map_err(|_| "bad nonce")?;
-    let pt = wrapping_cipher(pass, salt)?
+    let pt = wrapping_cipher(prefix, pass, salt)?
         .decrypt(&nonce, Payload { msg: ct, aad: prefix.as_bytes() })
         .map_err(|_| "wrong passphrase, or secret key file is corrupted")?;
     Ok(Zeroizing::new(pt))
@@ -493,10 +509,14 @@ fn read_public(path: &Path) -> Result<PubKey> {
 fn read_secret(path: &Path) -> Result<SecKey> {
     let s = read_key_file(path)?;
     let s = s.trim();
-    let (hybrid, bytes): (bool, Zeroizing<Vec<u8>>) = if let Some(b) = s.strip_prefix(HYB_SEC_ENC_PREFIX) {
-        (true, unwrap_secret(HYB_SEC_ENC_PREFIX, &unhex(b)?, &passphrase(false)?, SEED_LEN + X_LEN)?)
-    } else if let Some(b) = s.strip_prefix(SEC_ENC_PREFIX) {
-        (false, unwrap_secret(SEC_ENC_PREFIX, &unhex(b)?, &passphrase(false)?, SEED_LEN)?)
+    let enc_hyb = [HYB_SEC_ENC_PREFIX, HYB_SEC_ENC_PREFIX_V1].into_iter().find(|p| s.starts_with(p));
+    let enc_pq = [SEC_ENC_PREFIX, SEC_ENC_PREFIX_V1].into_iter().find(|p| s.starts_with(p));
+    let (hybrid, bytes): (bool, Zeroizing<Vec<u8>>) = if let Some(prefix) = enc_hyb {
+        let b = &s[prefix.len()..];
+        (true, unwrap_secret(prefix, &unhex(b)?, &passphrase(false)?, SEED_LEN + X_LEN)?)
+    } else if let Some(prefix) = enc_pq {
+        let b = &s[prefix.len()..];
+        (false, unwrap_secret(prefix, &unhex(b)?, &passphrase(false)?, SEED_LEN)?)
     } else if let Some(b) = s.strip_prefix(HYB_SEC_PREFIX) {
         (true, Zeroizing::new(unhex(b)?))
     } else if let Some(b) = s.strip_prefix(SEC_PREFIX) {
@@ -706,7 +726,7 @@ mod tests {
     #[test]
     fn key_wrapping() {
         let secret = [9u8; SEED_LEN + X_LEN];
-        for prefix in [SEC_ENC_PREFIX, HYB_SEC_ENC_PREFIX] {
+        for prefix in [SEC_ENC_PREFIX, HYB_SEC_ENC_PREFIX, SEC_ENC_PREFIX_V1, HYB_SEC_ENC_PREFIX_V1] {
             let enc = wrap_secret(prefix, &secret, "hunter2").unwrap();
             let blob = unhex(enc.trim().strip_prefix(prefix).unwrap()).unwrap();
             let n = secret.len();
@@ -716,8 +736,11 @@ mod tests {
             bad[SALT_LEN + NONCE_LEN] ^= 1;
             assert!(unwrap_secret(prefix, &bad, "hunter2", n).is_err());
             // a key wrapped under one prefix must not unwrap under the other
-            let other = if prefix == SEC_ENC_PREFIX { HYB_SEC_ENC_PREFIX } else { SEC_ENC_PREFIX };
+            let other = if prefix.contains("x25519") { SEC_ENC_PREFIX } else { HYB_SEC_ENC_PREFIX };
             assert!(unwrap_secret(other, &blob, "hunter2", n).is_err());
+            // ...nor under a different version (different Argon2 cost and AAD)
+            let ver = if prefix.ends_with("-v2:") { prefix.replace("-v2:", "-v1:") } else { prefix.replace("-v1:", "-v2:") };
+            assert!(unwrap_secret(&ver, &blob, "hunter2", n).is_err());
         }
     }
 

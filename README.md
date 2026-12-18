@@ -114,12 +114,13 @@ Keys are single-line text files (hex after the prefix):
 | --- | --- |
 | `*.pub` (hybrid) | `pqc-x25519-mlkem768-public:` + X25519 public key (32 B) \| ML-KEM encapsulation key |
 | `*.sec` (hybrid) | `pqc-x25519-mlkem768-secret:` + ML-KEM seed (64 B) \| X25519 secret (32 B) |
-| `*.sec` (hybrid, encrypted, default) | `pqc-x25519-mlkem768-secret-argon2id-v1:` + salt (16 B) \| nonce (12 B) \| AEAD(secret) |
+| `*.sec` (hybrid, encrypted, default) | `pqc-x25519-mlkem768-secret-argon2id-v2:` + salt (16 B) \| nonce (12 B) \| AEAD(secret) |
 | `*.pub` (ML-KEM only) | `pqc-mlkem768-public:` + encapsulation key |
-| `*.sec` (ML-KEM only) | `pqc-mlkem768-secret:` (or `-secret-argon2id-v1:` when encrypted) + 64-byte seed |
+| `*.sec` (ML-KEM only) | `pqc-mlkem768-secret:` (or `-secret-argon2id-v2:` when encrypted) + 64-byte seed |
 
-Passphrase encryption uses Argon2id (64 MiB, 3 passes, 1 lane); the key-file
-prefix is bound as AAD.
+Passphrase encryption uses Argon2id (256 MiB, 3 passes, 1 lane); the key-file
+prefix is bound as AAD. Keys created by earlier releases use the `-v1:` prefix
+(64 MiB) and can still be read; new keys are always written as `-v2:`.
 
 ## Ciphertext format
 
