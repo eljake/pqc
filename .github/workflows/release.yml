@@ -43,6 +43,10 @@ jobs:
           - name: aarch64-macos
             os: macos-latest
             target: aarch64-apple-darwin
+          - name: x86_64-macos
+            # native Intel runner, so the tests and --version check can run
+            os: macos-15-intel
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

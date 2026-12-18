@@ -21,7 +21,7 @@ cargo build --release
 
 Run the tests with `cargo test`.
 
-Prebuilt binaries for Windows, Linux and macOS (Apple Silicon) are on the
+Prebuilt binaries for Windows, Linux and macOS (Apple Silicon and Intel) are on the
 [Releases](https://github.com/eljake/pqc/releases) page. Check your download
 against `SHA256SUMS.txt`. macOS may block the unsigned binary the first time;
 run `xattr -d com.apple.quarantine pqc` to allow it.
