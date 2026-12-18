@@ -41,6 +41,12 @@ with Argon2id + ChaCha20-Poly1305. Pass `--no-passphrase` to store it
 unencrypted, or set `PQC_PASSPHRASE` for non-interactive use. Pass `--pq-only`
 to generate a legacy ML-KEM-only key instead of the hybrid default.
 
+New passphrases must be at least 12 characters (this also applies to
+`PQC_PASSPHRASE` when creating a key). The minimum is only a floor: the
+passphrase is the weakest link protecting a stolen `.sec` file, so prefer a
+random passphrase of 5-6 words. Unlocking an existing key does not enforce the
+minimum, so keys created with shorter passphrases keep working.
+
 `keygen` never overwrites existing files. The `.sec` file is created with mode
 `0600` on Unix. On Windows it inherits the folder's permissions and `keygen`
 prints a warning: keep it in a folder only you can read, such as your user
