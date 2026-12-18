@@ -26,20 +26,6 @@ Prebuilt binaries for Windows, Linux and macOS (Apple Silicon and Intel) are on 
 against `SHA256SUMS.txt`. macOS may block the unsigned binary the first time;
 run `xattr -d com.apple.quarantine pqc` to allow it.
 
-### Making a release
-
-1. Set `version` in `Cargo.toml` (for example `0.2.0`) and commit it.
-2. Tag the commit and push the tag:
-
-   ```sh
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-
-The release workflow checks that the tag matches `Cargo.toml`, runs the tests
-and builds on each platform, then publishes a GitHub Release with the archives
-and checksums.
-
 ## Usage
 
 ### Generate a keypair
