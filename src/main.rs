@@ -309,9 +309,33 @@ fn unhex(s: &str) -> Result<Vec<u8>> {
         .collect())
 }
 
+/// Minimum passphrase length (in characters) enforced when creating a key.
+const MIN_PASSPHRASE_CHARS: usize = 12;
+
+fn check_new_passphrase(p: &str) -> Result<()> {
+    if p.is_empty() {
+        return Err("empty passphrase (use --no-passphrase to store the key unencrypted)".into());
+    }
+    if p.chars().count() < MIN_PASSPHRASE_CHARS {
+        return Err(format!(
+            "passphrase too short: use at least {MIN_PASSPHRASE_CHARS} characters \
+             (a random 5-6 word passphrase is recommended)"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `confirm` is true when creating a new key: the passphrase is then confirmed
+/// and checked against the minimum length. Unlocking an existing key skips the
+/// length check so older keys with shorter passphrases still work.
 fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
     if let Ok(p) = std::env::var("PQC_PASSPHRASE") {
-        return Ok(Zeroizing::new(p));
+        let p = Zeroizing::new(p);
+        if confirm {
+            check_new_passphrase(&p)?;
+        }
+        return Ok(p);
     }
     let p = Zeroizing::new(rpassword::prompt_password("Passphrase: ")?);
     if confirm {
@@ -319,9 +343,9 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
         if *p != *again {
             return Err("passphrases do not match".into());
         }
-    }
-    if p.is_empty() {
-        return Err("empty passphrase (use --no-passphrase to store the key unencrypted)".into());
+        check_new_passphrase(&p)?;
+    } else if p.is_empty() {
+        return Err("empty passphrase".into());
     }
     Ok(p)
 }
