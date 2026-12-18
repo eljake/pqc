@@ -84,6 +84,10 @@ temporary file that replaces the destination only on success, so a failed
 decryption leaves any existing file untouched. When writing to stdout, chunks
 already verified have been written before a later failure is detected.
 
+Prefer `-o` over shell redirection (`> notes.txt`). The shell creates or
+truncates the redirect target before `pqc` starts, so a failed decryption (for
+example a wrong passphrase) leaves an empty file, or wipes an existing one.
+
 A hybrid secret key decrypts hybrid files, and an ML-KEM-only key decrypts
 legacy `PQC1` files; mixing them is rejected.
 
