@@ -2,6 +2,7 @@
 name = "pqc"
 version = "0.3.2"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [dependencies]
 argon2 = "0.6.0"

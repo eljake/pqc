@@ -139,3 +139,7 @@ prefix is bound as AAD. Keys created by earlier releases use the `-v1:` prefix
 
 `ml-kem`, `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`,
 `zeroize`, `getrandom`, `rpassword`, `clap`.
+
+## License
+
+GNU General Public License v3.0
