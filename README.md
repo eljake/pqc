@@ -7,7 +7,7 @@ Post-quantum hybrid file and text encryption in Rust.
 with each algorithm for every message and both are combined with
 **HKDF-SHA256**, so the message stays confidential unless *both* X25519 and
 ML-KEM are broken. The data is encrypted with **ChaCha20-Poly1305** in
-authenticated 64 KiB chunks.
+authenticated 64 KiB chunks. It can also sign files with **ML-DSA-65** (FIPS 204).
 
 > **Warning:** this is an unaudited hobby project. Do not rely on it to protect
 > data you cannot afford to lose or leak.
@@ -52,6 +52,48 @@ minimum, so keys created with shorter passphrases keep working.
 `0600` on Unix. On Windows it inherits the folder's permissions and `keygen`
 prints a warning: keep it in a folder only you can read, such as your user
 profile. **Never commit or share the `.sec` file.**
+
+### Sign and verify
+
+Signing uses a separate key pair, made with `--sign`:
+
+```sh
+pqc keygen --sign alice-sign           # alice-sign.pub and alice-sign.sec
+pqc sign -k alice-sign.sec -o report.pdf.sig report.pdf
+pqc verify -k alice-sign.pub -s report.pdf.sig report.pdf
+# signature valid
+```
+
+`sign` writes a detached signature (text, about 6.6 KB) to stdout or `-o`. Send
+it with the file and the signer's `.pub`. `verify` exits with status 0 and
+prints `signature valid`, or exits with status 1 and an error if the file, the
+signature or the key do not match. Both read stdin when no file is given, and
+files of any size are streamed.
+
+- The algorithm is ML-DSA-65 (NIST category 3). Unlike encryption there is no
+  X25519 half: signatures only need to resist forgery *at the time they are
+  checked*, so there is nothing to harvest now and break later.
+- The file is hashed with SHA-512 and the digest is signed with the context
+  string `pqc-tool v1 file signature`, so these signatures cannot be mistaken for
+  any other use of the key. Signing is randomised, so signing twice gives two
+  different, equally valid signatures. The output has been checked against
+  OpenSSL's ML-DSA in both directions.
+- Signing keys use the same `.pub` and `.sec` files and the same passphrase
+  protection, and `fingerprint`, `pubkey` and `passwd` work on them. A signing key
+  cannot encrypt or decrypt, and an encryption key cannot sign.
+- A valid signature shows the file was signed by the holder of the secret key. It
+  says nothing about who that is: check the signer's fingerprint out of band
+  first.
+
+### Recover a public key
+
+```sh
+pqc pubkey alice.sec -o alice.pub    # or omit -o to print it
+```
+
+If you lose a `.pub` file, `pubkey` re-creates it from the secret key (asking
+for the passphrase if the key is encrypted). The result is identical to the file
+`keygen` wrote, so the fingerprint is unchanged. `-o` replaces an existing file.
 
 ### Change a key's passphrase
 
@@ -151,6 +193,9 @@ Keys are single-line text files (hex after the prefix):
 | `*.sec` (hybrid, encrypted, default) | `pqc-x25519-mlkem768-secret-argon2id-v2:` + salt (16 B) \| nonce (12 B) \| AEAD(secret) |
 | `*.pub` (ML-KEM only) | `pqc-mlkem768-public:` + encapsulation key |
 | `*.sec` (ML-KEM only) | `pqc-mlkem768-secret:` (or `-secret-argon2id-v2:` when encrypted) + 64-byte seed |
+| `*.pub` (signing) | `pqc-mldsa65-public:` + ML-DSA-65 verifying key (1952 B) |
+| `*.sec` (signing) | `pqc-mldsa65-secret:` (or `-secret-argon2id-v2:` when encrypted) + 32-byte seed |
+| signature | `pqc-mldsa65-signature:` + ML-DSA-65 signature (3309 B) |
 
 Passphrase encryption uses Argon2id (256 MiB, 3 passes, 1 lane); the key-file
 prefix is bound as AAD. Keys created by earlier releases use the `-v1:` prefix
@@ -187,7 +232,7 @@ entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B)
 
 ## Dependencies
 
-`ml-kem`, `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`,
+`ml-kem`, `ml-dsa`, `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`,
 `zeroize`, `getrandom`, `rpassword`, `clap`.
 
 ## License

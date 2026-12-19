@@ -18,6 +18,9 @@
 //! counter | 3 zero bytes | final-chunk flag. The header is bound as AAD.
 //! The last chunk is always shorter than a full chunk (possibly empty).
 //!
+//! Signatures: ML-DSA-65 (FIPS 204) over the SHA-512 digest of the file, with
+//! the context string `SIGN_CTX`; detached, text-encoded, randomised.
+//!
 //! Secret keys are stored as seeds (ML-KEM 64 B [+ X25519 32 B]), by default
 //! encrypted with a passphrase (Argon2id -> ChaCha20-Poly1305). Output files
 //! are written to a temporary file and renamed only after success, so a failed
@@ -34,9 +37,10 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
 use clap::{Parser, Subcommand};
 use hkdf::Hkdf;
+use ml_dsa::{Generate, Keypair, MlDsa65, Signature, SigningKey, VerifyingKey};
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
 use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768, Seed};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret as XSecret};
 
 const MAGIC: &[u8; 4] = b"PQC1"; // legacy ML-KEM only
@@ -49,6 +53,13 @@ const FILE_KEY_LEN: usize = 32;
 const WRAPPED_KEY_LEN: usize = FILE_KEY_LEN + 16;
 const WRAP_AAD: &[u8] = b"pqc-tool v3 file key";
 const WRAP_NONCE: [u8; 12] = [0xff; 12]; // each wrapping key is single-use
+const SIGN_PUB_PREFIX: &str = "pqc-mldsa65-public:";
+const SIGN_SEC_PREFIX: &str = "pqc-mldsa65-secret:";
+const SIGN_SEC_ENC_PREFIX: &str = "pqc-mldsa65-secret-argon2id-v2:";
+const SIGN_SIG_PREFIX: &str = "pqc-mldsa65-signature:";
+const SIGN_SEED_LEN: usize = 32;
+/// ML-DSA context string: separates these signatures from any other use of a key.
+const SIGN_CTX: &[u8] = b"pqc-tool v1 file signature";
 const X_LEN: usize = 32;
 const KEM_CT_LEN: usize = 1088; // ML-KEM-768 ciphertext
 const CHUNK: usize = 64 * 1024;
@@ -90,6 +101,32 @@ enum Cmd {
         /// Generate a legacy ML-KEM-only key (no X25519 hybrid)
         #[arg(long)]
         pq_only: bool,
+        /// Generate an ML-DSA-65 signing key (for `sign` / `verify`) instead
+        /// of an encryption key
+        #[arg(long, conflicts_with = "pq_only")]
+        sign: bool,
+    },
+    /// Sign a file (or stdin) with a signing key; prints a detached signature
+    Sign {
+        /// Your signing key (.sec, made with `keygen --sign`)
+        #[arg(short, long)]
+        key: PathBuf,
+        /// Input file (default: stdin)
+        input: Option<PathBuf>,
+        /// Output file for the signature (default: stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Verify a detached signature of a file (or stdin)
+    Verify {
+        /// The signer's public key (.pub)
+        #[arg(short, long)]
+        key: PathBuf,
+        /// Signature file produced by `sign`
+        #[arg(short, long)]
+        signature: PathBuf,
+        /// Input file (default: stdin)
+        input: Option<PathBuf>,
     },
     /// Change (or remove) the passphrase of a secret key
     Passwd {
@@ -98,6 +135,14 @@ enum Cmd {
         /// Store the key unencrypted instead of under a new passphrase (not recommended)
         #[arg(long)]
         no_passphrase: bool,
+    },
+    /// Print the public key belonging to a secret key
+    Pubkey {
+        /// Secret key (.sec)
+        key: PathBuf,
+        /// Output file (default: stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Print the fingerprint of a public key, to verify it out of band
     Fingerprint {
@@ -150,7 +195,27 @@ fn run() -> Result<()> {
             name,
             no_passphrase,
             pq_only,
-        } => keygen(&name, no_passphrase, pq_only),
+            sign,
+        } => keygen(&name, no_passphrase, pq_only, sign),
+        Cmd::Sign { key, input, output } => {
+            let sk = read_secret(&key)?;
+            let mut r = open_in(input.as_deref())?;
+            let mut w = open_out(output.as_deref(), false, false)?;
+            sign(&sk, &mut r, &mut w)?;
+            w.finish()
+        }
+        Cmd::Verify {
+            key,
+            signature,
+            input,
+        } => {
+            let pk = read_public(&key)?;
+            let sig = read_key_file(&signature)?;
+            let mut r = open_in(input.as_deref())?;
+            verify(&pk, &sig, &mut r)?;
+            println!("signature valid");
+            Ok(())
+        }
         Cmd::Encrypt {
             key,
             input,
@@ -183,6 +248,12 @@ fn run() -> Result<()> {
                 (!no_passphrase).then_some(&ask_new as &dyn Fn() -> Result<Zeroizing<String>>),
             )
         }
+        Cmd::Pubkey { key, output } => {
+            let text = public_key_text(&public_of(&read_secret(&key)?));
+            let mut w = open_out(output.as_deref(), false, false)?;
+            w.write_all(text.as_bytes())?;
+            w.finish()
+        }
         Cmd::Fingerprint { key } => {
             println!("{}", fingerprint(&read_public(&key)?));
             Ok(())
@@ -203,12 +274,73 @@ fn run() -> Result<()> {
 enum PubKey {
     Pq(EncapsulationKey<MlKem768>),
     Hybrid(EncapsulationKey<MlKem768>, [u8; X_LEN]),
+    /// ML-DSA-65 verifying key: can check signatures but not encrypt.
+    Sign(VerifyingKey<MlDsa65>),
 }
 
 /// A recipient's secret key.
 enum SecKey {
     Pq(DecapsulationKey<MlKem768>),
     Hybrid(DecapsulationKey<MlKem768>, Zeroizing<[u8; X_LEN]>),
+    /// ML-DSA-65 signing key: can sign but not decrypt.
+    Sign(SigningKey<MlDsa65>),
+}
+
+/// What a secret key file holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SecKind {
+    Pq,
+    Hybrid,
+    Sign,
+}
+
+impl SecKind {
+    fn secret_len(self) -> usize {
+        match self {
+            SecKind::Pq => SEED_LEN,
+            SecKind::Hybrid => SEED_LEN + X_LEN,
+            SecKind::Sign => SIGN_SEED_LEN,
+        }
+    }
+    fn plain_prefix(self) -> &'static str {
+        match self {
+            SecKind::Pq => SEC_PREFIX,
+            SecKind::Hybrid => HYB_SEC_PREFIX,
+            SecKind::Sign => SIGN_SEC_PREFIX,
+        }
+    }
+    fn enc_prefix(self) -> &'static str {
+        match self {
+            SecKind::Pq => SEC_ENC_PREFIX,
+            SecKind::Hybrid => HYB_SEC_ENC_PREFIX,
+            SecKind::Sign => SIGN_SEC_ENC_PREFIX,
+        }
+    }
+}
+
+/// The contents of a `.pub` file.
+fn public_key_text(pk: &PubKey) -> String {
+    match pk {
+        PubKey::Pq(ek) => format!("{PUB_PREFIX}{}\n", hex(ek.to_bytes().as_slice())),
+        PubKey::Hybrid(ek, xpk) => {
+            let mut bytes = xpk.to_vec();
+            bytes.extend_from_slice(ek.to_bytes().as_slice());
+            format!("{HYB_PUB_PREFIX}{}\n", hex(&bytes))
+        }
+        PubKey::Sign(vk) => format!("{SIGN_PUB_PREFIX}{}\n", hex(vk.to_bytes().as_slice())),
+    }
+}
+
+/// The public key belonging to a secret key.
+fn public_of(sk: &SecKey) -> PubKey {
+    match sk {
+        SecKey::Pq(dk) => PubKey::Pq(dk.encapsulation_key().clone()),
+        SecKey::Hybrid(dk, xsk) => PubKey::Hybrid(
+            dk.encapsulation_key().clone(),
+            XPublic::from(&XSecret::from(**xsk)).to_bytes(),
+        ),
+        SecKey::Sign(sk) => PubKey::Sign(sk.verifying_key()),
+    }
 }
 
 /// SHA-256 over the key kind and raw public key bytes, as 8 groups of 8 hex
@@ -224,6 +356,10 @@ fn fingerprint(pk: &PubKey) -> String {
             h.update(HYB_PUB_PREFIX);
             h.update(xpk);
             h.update(ek.to_bytes().as_slice());
+        }
+        PubKey::Sign(vk) => {
+            h.update(SIGN_PUB_PREFIX);
+            h.update(vk.to_bytes().as_slice());
         }
     }
     hex(&h.finalize())
@@ -298,6 +434,7 @@ fn encapsulate(pk: &PubKey) -> Result<(u8, Vec<u8>, ChaCha20Poly1305)> {
             let (ct, ss) = ek.encapsulate();
             Ok((KIND_PQ, ct.to_vec(), derive_cipher(ss.as_slice())))
         }
+        PubKey::Sign(_) => Err("this is a signing key; it cannot encrypt".into()),
         PubKey::Hybrid(ek, xpk) => {
             let (ct, ss_kem) = ek.encapsulate();
             let mut seed = Zeroizing::new([0u8; 32]);
@@ -432,6 +569,9 @@ fn encrypt_stream(
 
 fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     const BAD_HEADER: &str = "not a pqc file (bad or truncated header)";
+    if matches!(sk, SecKey::Sign(_)) {
+        return Err("this is a signing key; it cannot decrypt".into());
+    }
     let mut magic = [0u8; 4];
     if read_full(r, &mut magic)? != magic.len() {
         return Err(BAD_HEADER.into());
@@ -683,16 +823,62 @@ fn unwrap_secret(
     Ok(Zeroizing::new(pt))
 }
 
-fn keygen(name: &Path, no_passphrase: bool, pq_only: bool) -> Result<()> {
+/// SHA-512 of everything `r` yields. Files are signed via this digest so that
+/// arbitrarily large inputs can be streamed.
+fn file_digest(r: &mut dyn Read) -> Result<[u8; 64]> {
+    let mut h = Sha512::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = read_full(r, &mut buf)?;
+        h.update(&buf[..n]);
+        if n < CHUNK {
+            return Ok(h.finalize().into());
+        }
+    }
+}
+
+/// Write a detached ML-DSA-65 signature of `r` to `w`.
+fn sign(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    let SecKey::Sign(sk) = sk else {
+        return Err("this is an encryption key; sign with a key made by `keygen --sign`".into());
+    };
+    let digest = file_digest(r)?;
+    let sig = sk
+        .expanded_key()
+        .sign_randomized(&digest, SIGN_CTX, &mut getrandom::SysRng)
+        .map_err(|_| "signing failed")?;
+    writeln!(w, "{SIGN_SIG_PREFIX}{}", hex(sig.encode().as_slice()))?;
+    Ok(())
+}
+
+/// Check the detached signature text `sig` against the data in `r`.
+fn verify(pk: &PubKey, sig: &str, r: &mut dyn Read) -> Result<()> {
+    let PubKey::Sign(vk) = pk else {
+        return Err(
+            "this is an encryption key; verify with the signer's signing public key".into(),
+        );
+    };
+    let body = sig
+        .trim()
+        .strip_prefix(SIGN_SIG_PREFIX)
+        .ok_or("not a pqc signature file")?;
+    let sig = Signature::<MlDsa65>::try_from(unhex(body)?.as_slice())
+        .map_err(|_| "signature is malformed")?;
+    let digest = file_digest(r)?;
+    if vk.verify_with_context(&digest, SIGN_CTX, &sig) {
+        Ok(())
+    } else {
+        Err("signature is INVALID: wrong key, or the file or signature was altered".into())
+    }
+}
+
+fn keygen(name: &Path, no_passphrase: bool, pq_only: bool, sign: bool) -> Result<()> {
     // Ask for the passphrase before creating anything.
     let pass = if no_passphrase {
         None
     } else {
         Some(passphrase(true)?)
     };
-
-    let (dk, ek) = MlKem768::generate_keypair();
-    let seed = dk.to_seed().ok_or("could not export key seed")?;
 
     // Append (don't replace) the extension: "alice.v1" -> "alice.v1.pub".
     let with = |ext: &str| {
@@ -702,16 +888,25 @@ fn keygen(name: &Path, no_passphrase: bool, pq_only: bool) -> Result<()> {
     };
     let (pub_path, sec_path) = (with(".pub"), with(".sec"));
 
-    let (pub_text, sec_text) = if pq_only {
+    let (pub_text, sec_text) = if sign {
+        let sk = SigningKey::<MlDsa65>::generate();
+        let seed = Zeroizing::new(sk.to_seed());
+        let sec = match &pass {
+            Some(p) => wrap_secret(SIGN_SEC_ENC_PREFIX, seed.as_slice(), p)?,
+            None => format!("{SIGN_SEC_PREFIX}{}\n", hex(seed.as_slice())),
+        };
+        (public_key_text(&PubKey::Sign(sk.verifying_key())), sec)
+    } else if pq_only {
+        let (dk, ek) = MlKem768::generate_keypair();
+        let seed = dk.to_seed().ok_or("could not export key seed")?;
         let sec = match &pass {
             Some(p) => wrap_secret(SEC_ENC_PREFIX, seed.as_slice(), p)?,
             None => format!("{SEC_PREFIX}{}\n", hex(seed.as_slice())),
         };
-        (
-            format!("{PUB_PREFIX}{}\n", hex(ek.to_bytes().as_slice())),
-            sec,
-        )
+        (public_key_text(&PubKey::Pq(ek)), sec)
     } else {
+        let (dk, ek) = MlKem768::generate_keypair();
+        let seed = dk.to_seed().ok_or("could not export key seed")?;
         let mut xs = Zeroizing::new([0u8; X_LEN]);
         getrandom::fill(&mut *xs).map_err(|e| e.to_string())?;
         let xpk = XPublic::from(&XSecret::from(*xs)).to_bytes();
@@ -721,9 +916,7 @@ fn keygen(name: &Path, no_passphrase: bool, pq_only: bool) -> Result<()> {
             Some(p) => wrap_secret(HYB_SEC_ENC_PREFIX, &secret, p)?,
             None => format!("{HYB_SEC_PREFIX}{}\n", hex(&secret)),
         };
-        let mut pk = xpk.to_vec();
-        pk.extend_from_slice(ek.to_bytes().as_slice());
-        (format!("{HYB_PUB_PREFIX}{}\n", hex(&pk)), sec)
+        (public_key_text(&PubKey::Hybrid(ek, xpk)), sec)
     };
     let sec_text = Zeroizing::new(sec_text);
 
@@ -799,59 +992,75 @@ fn read_public(path: &Path) -> Result<PubKey> {
         Ok(PubKey::Hybrid(parse_ek(&bytes[X_LEN..])?, xpk))
     } else if let Some(body) = s.strip_prefix(PUB_PREFIX) {
         Ok(PubKey::Pq(parse_ek(&unhex(body)?)?))
+    } else if let Some(body) = s.strip_prefix(SIGN_PUB_PREFIX) {
+        let enc = unhex(body)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| "public key has wrong length")?;
+        Ok(PubKey::Sign(VerifyingKey::<MlDsa65>::decode(&enc)))
     } else {
         Err(format!("{}: not a valid public key file", path.display()).into())
     }
 }
 
 fn read_secret(path: &Path) -> Result<SecKey> {
-    let (hybrid, bytes) = read_secret_bytes(path, || passphrase(false))?;
-    if hybrid {
-        let xs: [u8; X_LEN] = bytes[SEED_LEN..].try_into().expect("slice length");
-        Ok(SecKey::Hybrid(
-            parse_seed(&bytes[..SEED_LEN])?,
-            Zeroizing::new(xs),
-        ))
-    } else {
-        Ok(SecKey::Pq(parse_seed(&bytes)?))
+    let (kind, bytes) = read_secret_bytes(path, || passphrase(false))?;
+    match kind {
+        SecKind::Hybrid => {
+            let xs: [u8; X_LEN] = bytes[SEED_LEN..].try_into().expect("slice length");
+            Ok(SecKey::Hybrid(
+                parse_seed(&bytes[..SEED_LEN])?,
+                Zeroizing::new(xs),
+            ))
+        }
+        SecKind::Pq => Ok(SecKey::Pq(parse_seed(&bytes)?)),
+        SecKind::Sign => {
+            let seed =
+                ml_dsa::Seed::try_from(&bytes[..]).map_err(|_| "secret key has wrong length")?;
+            Ok(SecKey::Sign(SigningKey::<MlDsa65>::from_seed(&seed)))
+        }
     }
 }
 
-/// Read a secret key file and return whether it is a hybrid key plus its raw
+/// Read a secret key file and return what kind of key it is plus its raw
 /// secret bytes. `ask` supplies the passphrase if the file is encrypted.
 fn read_secret_bytes(
     path: &Path,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
-) -> Result<(bool, Zeroizing<Vec<u8>>)> {
-    let s = read_key_file(path)?;
-    let s = s.trim();
-    let enc_hyb = [HYB_SEC_ENC_PREFIX, HYB_SEC_ENC_PREFIX_V1]
-        .into_iter()
-        .find(|p| s.starts_with(p));
-    let enc_pq = [SEC_ENC_PREFIX, SEC_ENC_PREFIX_V1]
-        .into_iter()
-        .find(|p| s.starts_with(p));
-    let (hybrid, bytes): (bool, Zeroizing<Vec<u8>>) = if let Some(prefix) = enc_hyb {
-        let b = &s[prefix.len()..];
+) -> Result<(SecKind, Zeroizing<Vec<u8>>)> {
+    let file = read_key_file(path)?;
+    let s = file.trim();
+    // (kind, current encrypted prefix, older encrypted prefix, if any)
+    let encrypted = [
         (
-            true,
-            unwrap_secret(prefix, &unhex(b)?, &ask()?, SEED_LEN + X_LEN)?,
-        )
-    } else if let Some(prefix) = enc_pq {
-        let b = &s[prefix.len()..];
-        (false, unwrap_secret(prefix, &unhex(b)?, &ask()?, SEED_LEN)?)
-    } else if let Some(b) = s.strip_prefix(HYB_SEC_PREFIX) {
-        (true, Zeroizing::new(unhex(b)?))
-    } else if let Some(b) = s.strip_prefix(SEC_PREFIX) {
-        (false, Zeroizing::new(unhex(b)?))
-    } else {
-        return Err(format!("{}: not a valid secret key file", path.display()).into());
-    };
-    let want = if hybrid { SEED_LEN + X_LEN } else { SEED_LEN };
-    if bytes.len() != want {
-        return Err("secret key has wrong length".into());
+            SecKind::Hybrid,
+            HYB_SEC_ENC_PREFIX,
+            Some(HYB_SEC_ENC_PREFIX_V1),
+        ),
+        (SecKind::Pq, SEC_ENC_PREFIX, Some(SEC_ENC_PREFIX_V1)),
+        (SecKind::Sign, SIGN_SEC_ENC_PREFIX, None),
+    ];
+    for (kind, current, older) in encrypted {
+        if let Some(prefix) = [Some(current), older]
+            .into_iter()
+            .flatten()
+            .find(|p| s.starts_with(p))
+        {
+            let blob = unhex(&s[prefix.len()..])?;
+            let secret = unwrap_secret(prefix, &blob, &ask()?, kind.secret_len())?;
+            return Ok((kind, secret));
+        }
     }
-    Ok((hybrid, bytes))
+    for kind in [SecKind::Hybrid, SecKind::Pq, SecKind::Sign] {
+        if let Some(body) = s.strip_prefix(kind.plain_prefix()) {
+            let bytes = Zeroizing::new(unhex(body)?);
+            if bytes.len() != kind.secret_len() {
+                return Err("secret key has wrong length".into());
+            }
+            return Ok((kind, bytes));
+        }
+    }
+    Err(format!("{}: not a valid secret key file", path.display()).into())
 }
 
 /// Re-encrypt a secret key file under a new passphrase (`ask_new` is `Some`),
@@ -862,16 +1071,12 @@ fn change_passphrase(
     ask_old: impl FnOnce() -> Result<Zeroizing<String>>,
     ask_new: Option<&dyn Fn() -> Result<Zeroizing<String>>>,
 ) -> Result<()> {
-    let (hybrid, bytes) = read_secret_bytes(path, ask_old)?;
+    let (kind, bytes) = read_secret_bytes(path, ask_old)?;
     let text = match ask_new {
         Some(ask_new) => {
             let pass = ask_new()?;
             check_new_passphrase(&pass)?;
-            let prefix = if hybrid {
-                HYB_SEC_ENC_PREFIX
-            } else {
-                SEC_ENC_PREFIX
-            };
+            let prefix = kind.enc_prefix();
             let text = Zeroizing::new(wrap_secret(prefix, &bytes, &pass)?);
             let blob = unhex(text.trim().strip_prefix(prefix).ok_or("internal error")?)?;
             let back = unwrap_secret(prefix, &blob, &pass, bytes.len())?;
@@ -880,10 +1085,7 @@ fn change_passphrase(
             }
             text
         }
-        None => {
-            let prefix = if hybrid { HYB_SEC_PREFIX } else { SEC_PREFIX };
-            Zeroizing::new(format!("{prefix}{}\n", hex(&bytes)))
-        }
+        None => Zeroizing::new(format!("{}{}\n", kind.plain_prefix(), hex(&bytes))),
     };
     let mut w = open_out(Some(path), false, true)?;
     w.write_all(text.as_bytes())?;
@@ -1228,7 +1430,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         for pq_only in [false, true] {
             let name = dir.join(if pq_only { "pq" } else { "hybrid" });
-            keygen(&name, true, pq_only).unwrap();
+            keygen(&name, true, pq_only, false).unwrap();
             let (pub_path, sec_path) = (
                 dir.join(format!("{}.pub", name.display())),
                 dir.join(format!("{}.sec", name.display())),
@@ -1239,8 +1441,14 @@ mod tests {
             let data: Vec<u8> = (0..CHUNK + 123).map(|i| (i % 251) as u8).collect();
             assert_eq!(dec(&sk, &enc(&pk, &data)).unwrap(), data);
 
+            // the public key can be re-derived from the secret key, byte for byte
+            assert_eq!(
+                public_key_text(&public_of(&sk)),
+                fs::read_to_string(&pub_path).unwrap()
+            );
+
             // keygen must never overwrite an existing key
-            assert!(keygen(&name, true, pq_only).is_err());
+            assert!(keygen(&name, true, pq_only, false).is_err());
             // a public key file is not a secret key file, and vice versa
             assert!(read_secret(&pub_path).is_err());
             assert!(read_public(&sec_path).is_err());
@@ -1270,6 +1478,7 @@ mod tests {
             .map(|(_, pk)| match pk {
                 PubKey::Pq(ek) => PubKey::Pq(ek.clone()),
                 PubKey::Hybrid(ek, x) => PubKey::Hybrid(ek.clone(), *x),
+                PubKey::Sign(_) => unreachable!(),
             })
             .collect();
         for n in [0, 1, CHUNK, 2 * CHUNK + 9] {
@@ -1396,8 +1605,9 @@ mod tests {
             )
             .unwrap();
             let before = fs::read(&path).unwrap();
+            let kind = if hybrid { SecKind::Hybrid } else { SecKind::Pq };
             let read =
-                |p: &'static str| read_secret_bytes(&path, pw(p)).map(|(h, b)| (h, b.to_vec()));
+                |p: &'static str| read_secret_bytes(&path, pw(p)).map(|(k, b)| (k, b.to_vec()));
 
             // wrong current passphrase, or a too-short new one: file untouched
             assert!(change_passphrase(&path, pw("wrong"), Some(&pw("new-passphrase-22"))).is_err());
@@ -1412,7 +1622,7 @@ mod tests {
             .unwrap();
             assert_ne!(fs::read(&path).unwrap(), before);
             assert!(read("old-passphrase-1").is_err());
-            assert_eq!(read("new-passphrase-22").unwrap(), (hybrid, secret.clone()));
+            assert_eq!(read("new-passphrase-22").unwrap(), (kind, secret.clone()));
 
             if hybrid {
                 // remove the passphrase, then add one again
@@ -1424,7 +1634,10 @@ mod tests {
                 );
                 assert_eq!(read_secret_bytes(&path, never).unwrap().1.to_vec(), secret);
                 change_passphrase(&path, never, Some(&pw("third-passphrase-3"))).unwrap();
-                assert_eq!(read("third-passphrase-3").unwrap(), (true, secret.clone()));
+                assert_eq!(
+                    read("third-passphrase-3").unwrap(),
+                    (SecKind::Hybrid, secret.clone())
+                );
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1437,6 +1650,144 @@ mod tests {
         }
         // only the two key files remain: no temp files left behind
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn sign_pair() -> (SecKey, PubKey) {
+        let sk = SigningKey::<MlDsa65>::generate();
+        let pk = PubKey::Sign(sk.verifying_key());
+        (SecKey::Sign(sk), pk)
+    }
+
+    fn sig_of(sk: &SecKey, data: &[u8]) -> String {
+        let mut out = Vec::new();
+        sign(sk, &mut &data[..], &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn check(pk: &PubKey, sig: &str, data: &[u8]) -> Result<()> {
+        verify(pk, sig, &mut &data[..])
+    }
+
+    #[test]
+    fn signatures_verify() {
+        let (sk, pk) = sign_pair();
+        for n in SIZES {
+            let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            let sig = sig_of(&sk, &data);
+            assert!(sig.starts_with(SIGN_SIG_PREFIX) && sig.ends_with('\n'));
+            check(&pk, &sig, &data).unwrap();
+        }
+    }
+
+    #[test]
+    fn signatures_reject_changes() {
+        let (sk, pk) = sign_pair();
+        let (_, other_pk) = sign_pair();
+        let data: Vec<u8> = (0..2 * CHUNK + 5).map(|i| (i % 251) as u8).collect();
+        let sig = sig_of(&sk, &data);
+        check(&pk, &sig, &data).unwrap();
+
+        // wrong key
+        assert!(check(&other_pk, &sig, &data).is_err());
+        // any change to the data: flipped bit, truncation, extension, swapped chunks
+        let mut t = data.clone();
+        t[CHUNK + 7] ^= 1;
+        assert!(check(&pk, &sig, &t).is_err());
+        assert!(check(&pk, &sig, &data[..data.len() - 1]).is_err());
+        assert!(check(&pk, &sig, &[&data[..], b"x"].concat()).is_err());
+        let swapped = [&data[CHUNK..2 * CHUNK], &data[..CHUNK], &data[2 * CHUNK..]].concat();
+        assert!(check(&pk, &sig, &swapped).is_err());
+        assert!(check(&pk, &sig, b"").is_err());
+        // any change to the signature itself
+        let (prefix_len, body_len) = (
+            SIGN_SIG_PREFIX.len(),
+            sig.trim().len() - SIGN_SIG_PREFIX.len(),
+        );
+        for pos in [prefix_len, prefix_len + 100, prefix_len + body_len - 1] {
+            let mut bad = sig.clone().into_bytes();
+            bad[pos] = if bad[pos] == b'0' { b'1' } else { b'0' };
+            assert!(check(&pk, std::str::from_utf8(&bad).unwrap(), &data).is_err());
+        }
+        assert!(check(&pk, &sig.trim()[..sig.trim().len() - 2], &data).is_err());
+        assert!(check(&pk, "", &data).is_err());
+        assert!(check(&pk, &sig.replace(SIGN_SIG_PREFIX, "pqc-other:"), &data).is_err());
+    }
+
+    #[test]
+    fn signing_is_randomised_but_always_verifies() {
+        let (sk, pk) = sign_pair();
+        let (a, b) = (sig_of(&sk, b"same"), sig_of(&sk, b"same"));
+        assert_ne!(a, b);
+        check(&pk, &a, b"same").unwrap();
+        check(&pk, &b, b"same").unwrap();
+    }
+
+    #[test]
+    fn signing_and_encryption_keys_do_not_mix() {
+        let (sign_sk, sign_pk) = sign_pair();
+        let (enc_sk, enc_pk) = hybrid_pair();
+        // encryption key cannot sign, nor verify
+        let mut out = Vec::new();
+        assert!(sign(&enc_sk, &mut &b"x"[..], &mut out).is_err());
+        assert!(check(&enc_pk, &sig_of(&sign_sk, b"x"), b"x").is_err());
+        // signing key cannot encrypt or decrypt
+        assert!(encrypt(std::slice::from_ref(&sign_pk), &mut &b"x"[..], &mut out).is_err());
+        assert!(encrypt(&[enc_pk, sign_pk], &mut &b"x"[..], &mut out).is_err());
+        let (_, pk2) = hybrid_pair();
+        assert!(dec(&sign_sk, &enc(&pk2, b"x")).is_err());
+    }
+
+    #[test]
+    fn signing_keys_work_through_files() {
+        let dir = std::env::temp_dir().join(format!("pqc-signkeys-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let name = dir.join("s");
+        keygen(&name, true, false, true).unwrap();
+        let (pub_path, sec_path) = (dir.join("s.pub"), dir.join("s.sec"));
+        let pk = read_public(&pub_path).unwrap();
+        let sk = read_secret(&sec_path).unwrap();
+        assert!(matches!((&pk, &sk), (PubKey::Sign(_), SecKey::Sign(_))));
+        check(&pk, &sig_of(&sk, b"hello"), b"hello").unwrap();
+        // the public key can be re-derived from the secret key, byte for byte
+        assert_eq!(
+            public_key_text(&public_of(&sk)),
+            fs::read_to_string(&pub_path).unwrap()
+        );
+        assert!(fingerprint(&pk).len() == 8 * 8 + 7);
+        // never overwrites
+        assert!(keygen(&name, true, false, true).is_err());
+        // a signing key file is not an encryption key
+        let mut out = Vec::new();
+        assert!(encrypt(&[pk], &mut &b"x"[..], &mut out).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn signing_key_passphrase_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("pqc-signpw-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pw = |p: &'static str| move || Ok(Zeroizing::new(p.to_string()));
+        let seed = [3u8; SIGN_SEED_LEN];
+        let path = dir.join("s.sec");
+        fs::write(
+            &path,
+            wrap_secret(SIGN_SEC_ENC_PREFIX, &seed, "first-passphrase-1").unwrap(),
+        )
+        .unwrap();
+        change_passphrase(
+            &path,
+            pw("first-passphrase-1"),
+            Some(&pw("second-passphrase-2")),
+        )
+        .unwrap();
+        assert!(read_secret_bytes(&path, pw("first-passphrase-1")).is_err());
+        let (kind, bytes) = read_secret_bytes(&path, pw("second-passphrase-2")).unwrap();
+        assert_eq!((kind, &bytes[..]), (SecKind::Sign, &seed[..]));
+        assert!(matches!(
+            read_secret_bytes(&path, pw("second-passphrase-2")),
+            Ok((SecKind::Sign, _))
+        ));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

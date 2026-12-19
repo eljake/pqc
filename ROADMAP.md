@@ -4,12 +4,12 @@ Ideas for future versions of pqc. Not commitments, just a list.
 
 ## Features
 
-- [ ] Signatures: sign and verify files (e.g. ML-DSA)
+- [x] Signatures: sign and verify files (ML-DSA-65)
 - [x] Multiple recipients: encrypt one file to several public keys
 - [ ] Key management
   - [x] Change a key's passphrase
   - [x] Print a key fingerprint
-  - [ ] Export the public key from a secret key
+  - [x] Export the public key from a secret key
 - [x] Stdin/stdout streaming: make piping work cleanly
 
 ## Quality

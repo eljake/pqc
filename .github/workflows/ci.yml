@@ -74,6 +74,24 @@ jobs:
           fi
           test "$(PQC_PASSPHRASE=another-test-passphrase "$bin" decrypt --key ci.sec msg.enc)" = "hello"
 
+          # the public key can be re-created from the secret key
+          "$bin" keygen --no-passphrase rec
+          cp rec.pub rec.pub.orig
+          "$bin" pubkey rec.sec -o rec.pub.new
+          cmp rec.pub.orig rec.pub.new
+
+          # signatures: valid, then rejected for a changed file and a wrong key
+          "$bin" keygen --no-passphrase --sign sg
+          "$bin" keygen --no-passphrase --sign sg-other
+          "$bin" sign -k sg.sec -o plain.bin.sig plain.bin
+          "$bin" verify -k sg.pub -s plain.bin.sig plain.bin
+          if "$bin" verify -k sg.pub -s plain.bin.sig msg.enc; then
+            echo "verify accepted a different file"; exit 1
+          fi
+          if "$bin" verify -k sg-other.pub -s plain.bin.sig plain.bin; then
+            echo "verify accepted the wrong key"; exit 1
+          fi
+
           # several recipients (hybrid and ML-KEM-only), unencrypted keys
           "$bin" keygen --no-passphrase m1
           "$bin" keygen --no-passphrase --pq-only m2
