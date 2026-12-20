@@ -11,6 +11,9 @@ authenticated 64 KiB chunks. It can also sign files with **ML-DSA-65** (FIPS 204
 
 > **Warning:** this is an unaudited hobby project. Do not rely on it to protect
 > data you cannot afford to lose or leak.
+>
+> See the [threat model](THREAT_MODEL.md) for what it does and does not protect,
+> and [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## Build
 

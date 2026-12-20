@@ -35,7 +35,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [ ] Fuzz the decrypt path and key parsers (`cargo-fuzz`)
 - [ ] Known-answer tests: official ML-KEM and ML-DSA vectors, plus a published format test vector
 - [ ] `cargo audit` and `cargo deny` in CI
-- [ ] `SECURITY.md` and a threat-model document
+- [x] `SECURITY.md` and a threat-model document
 
 ## Quality
 
