@@ -33,7 +33,7 @@
 //! or tampered decryption never leaves partial plaintext or clobbers a file.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -188,6 +188,10 @@ enum Cmd {
         /// and copy-on-write file systems; see the README
         #[arg(long, requires = "input", requires = "output", conflicts_with = "text")]
         shred: bool,
+        /// Write the ciphertext as text (base64 between BEGIN/END lines) for
+        /// pasting into email or chat. `decrypt` reads either form
+        #[arg(short, long)]
+        armor: bool,
     },
     /// Decrypt a file or an encrypted folder (or stdin) with a secret key,
     /// or with a passphrase when no key is given
@@ -251,6 +255,7 @@ fn run() -> Result<()> {
             output,
             text,
             shred,
+            armor,
         } => {
             if shred {
                 check_shred_target(
@@ -275,8 +280,14 @@ fn run() -> Result<()> {
                 && let Some(dir) = input.as_deref().filter(|p| p.is_dir())
             {
                 check_output_outside(dir, output.as_deref())?;
-                let mut w = open_out(output.as_deref(), true, false)?;
-                encrypt_dir(rcpt, dir, &mut w)?;
+                let mut w = open_out(output.as_deref(), !armor, false)?;
+                if armor {
+                    let mut aw = ArmorWriter::new(&mut w);
+                    encrypt_dir(rcpt, dir, &mut aw)?;
+                    aw.finish()?;
+                } else {
+                    encrypt_dir(rcpt, dir, &mut w)?;
+                }
                 if shred {
                     w.finish_durable()?;
                     return shred_tree(dir);
@@ -287,8 +298,14 @@ fn run() -> Result<()> {
                 (Some(t), _) => Box::new(io::Cursor::new(t.into_bytes())),
                 (None, i) => open_in(i.as_deref())?,
             };
-            let mut w = open_out(output.as_deref(), true, false)?;
-            encrypt_to(rcpt, false, &mut r, &mut w)?;
+            let mut w = open_out(output.as_deref(), !armor, false)?;
+            if armor {
+                let mut aw = ArmorWriter::new(&mut w);
+                encrypt_to(rcpt, false, &mut r, &mut aw)?;
+                aw.finish()?;
+            } else {
+                encrypt_to(rcpt, false, &mut r, &mut w)?;
+            }
             if shred {
                 drop(r); // release the input before overwriting it
                 w.finish_durable()?;
@@ -330,7 +347,7 @@ fn run() -> Result<()> {
                 Some(sk) => Unlock::Key(sk),
                 None => Unlock::Pass(&ask),
             };
-            let mut r = open_in(input.as_deref())?;
+            let mut r = dearmor(open_in(input.as_deref())?)?;
             let (cipher, header, archive) = read_header(unlock, &mut r)?;
             if archive {
                 let dest = output.as_deref().filter(|p| *p != Path::new("-")).ok_or(
@@ -980,6 +997,255 @@ fn check_output_outside(dir: &Path, output: Option<&Path>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+// ---------- ASCII armor ----------
+
+const ARMOR_BEGIN: &str = "-----BEGIN PQC ENCRYPTED FILE-----";
+const ARMOR_END: &str = "-----END PQC ENCRYPTED FILE-----";
+const ARMOR_LINE: usize = 64; // base64 characters per line
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Writes its input as base64 text between BEGIN and END lines. `finish` must
+/// be called to write the last partial group and the END line.
+struct ArmorWriter<W: Write> {
+    inner: W,
+    pending: [u8; 3],
+    n: usize,
+    col: usize,
+    started: bool,
+}
+
+impl<W: Write> ArmorWriter<W> {
+    fn new(inner: W) -> Self {
+        ArmorWriter {
+            inner,
+            pending: [0; 3],
+            n: 0,
+            col: 0,
+            started: false,
+        }
+    }
+
+    fn put(&mut self, chars: &[u8]) -> io::Result<()> {
+        if !self.started {
+            writeln!(self.inner, "{ARMOR_BEGIN}")?;
+            self.started = true;
+        }
+        for &c in chars {
+            if self.col == ARMOR_LINE {
+                self.inner.write_all(b"\n")?;
+                self.col = 0;
+            }
+            self.inner.write_all(&[c])?;
+            self.col += 1;
+        }
+        Ok(())
+    }
+
+    fn group(&mut self, g: [u8; 3], len: usize) -> io::Result<()> {
+        let v = u32::from(g[0]) << 16 | u32::from(g[1]) << 8 | u32::from(g[2]);
+        let mut out = [b'='; 4];
+        for (i, o) in out.iter_mut().enumerate().take(len + 1) {
+            *o = B64[(v >> (18 - 6 * i) & 63) as usize];
+        }
+        self.put(&out)
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if self.n > 0 {
+            let mut g = [0u8; 3];
+            g[..self.n].copy_from_slice(&self.pending[..self.n]);
+            self.group(g, self.n)?;
+        }
+        self.put(&[])?; // the BEGIN line, even for empty input
+        if self.col > 0 {
+            self.inner.write_all(b"\n")?;
+        }
+        writeln!(self.inner, "{ARMOR_END}")
+    }
+}
+
+impl<W: Write> Write for ArmorWriter<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        for &byte in b {
+            self.pending[self.n] = byte;
+            self.n += 1;
+            if self.n == 3 {
+                self.group(self.pending, 3)?;
+                self.n = 0;
+            }
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn bad_armor(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("bad armor: {msg}"))
+}
+
+/// Reads armored text back into bytes. Line lengths and line endings do not
+/// matter (mail programs re-wrap), but the BEGIN and END lines must be there:
+/// a missing END line means the text was cut short.
+struct ArmorReader<R: BufRead> {
+    inner: R,
+    out: Vec<u8>,
+    pos: usize,
+    quad: Vec<u8>, // 6-bit values of an incomplete group
+    begun: bool,
+    padded: bool, // `=` seen: no more data may follow
+    ended: bool,
+}
+
+impl<R: BufRead> ArmorReader<R> {
+    fn new(inner: R) -> Self {
+        ArmorReader {
+            inner,
+            out: Vec::new(),
+            pos: 0,
+            quad: Vec::new(),
+            begun: false,
+            padded: false,
+            ended: false,
+        }
+    }
+
+    /// Decode one more line into `out`. Returns false at end of input.
+    fn next_line(&mut self) -> io::Result<bool> {
+        let mut raw = Vec::new();
+        // lines are short; bound them so a hostile file cannot fill memory
+        if (&mut self.inner)
+            .take(1 << 20)
+            .read_until(b'\n', &mut raw)?
+            == 0
+        {
+            return if self.ended {
+                Ok(false)
+            } else {
+                Err(bad_armor("the END line is missing (text cut short?)"))
+            };
+        }
+        let line = std::str::from_utf8(&raw)
+            .map_err(|_| bad_armor("not text"))?
+            .trim();
+        if self.ended {
+            return if line.is_empty() {
+                Ok(true)
+            } else {
+                Err(bad_armor("unexpected text after the END line"))
+            };
+        }
+        if !self.begun {
+            if line.is_empty() {
+                return Ok(true);
+            }
+            if line != ARMOR_BEGIN {
+                return Err(bad_armor("missing BEGIN line"));
+            }
+            self.begun = true;
+            return Ok(true);
+        }
+        if line == ARMOR_END {
+            if !self.quad.is_empty() {
+                return Err(bad_armor("data ends in the middle of a group"));
+            }
+            self.ended = true;
+            return Ok(true);
+        }
+        self.out.clear();
+        self.pos = 0;
+        for c in line.bytes().filter(|c| !c.is_ascii_whitespace()) {
+            if c == b'=' {
+                self.padded = true;
+                if self.quad.len() >= 4 {
+                    return Err(bad_armor("bad padding"));
+                }
+                self.quad.push(64); // marks padding
+                continue;
+            }
+            if self.padded {
+                return Err(bad_armor("data after padding"));
+            }
+            let v = B64
+                .iter()
+                .position(|&b| b == c)
+                .ok_or_else(|| bad_armor("invalid character"))? as u8;
+            self.quad.push(v);
+            if self.quad.len() == 4 {
+                self.flush_quad()?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn flush_quad(&mut self) -> io::Result<()> {
+        let q = std::mem::take(&mut self.quad);
+        let data: Vec<u8> = q.iter().copied().filter(|&v| v < 64).collect();
+        let pads = q.len() - data.len();
+        let ok = match (data.len(), pads) {
+            (4, 0) | (3, 1) | (2, 2) => q.len() == 4,
+            _ => false,
+        };
+        if !ok {
+            return Err(bad_armor("bad padding"));
+        }
+        let mut v = 0u32;
+        for (i, d) in data.iter().enumerate() {
+            v |= u32::from(*d) << (18 - 6 * i);
+        }
+        let bytes = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+        let n = data.len() - 1;
+        if bytes[n..].iter().any(|&b| b != 0) {
+            return Err(bad_armor("non-canonical padding bits"));
+        }
+        self.out.extend_from_slice(&bytes[..n]);
+        Ok(())
+    }
+}
+
+impl<R: BufRead> Read for ArmorReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.pos < self.out.len() {
+                let n = buf.len().min(self.out.len() - self.pos);
+                buf[..n].copy_from_slice(&self.out[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if buf.is_empty() || !self.next_line()? {
+                return Ok(0);
+            }
+            // a padded group completes only once the line holding it is read
+            if self.padded && self.quad.len() == 4 {
+                self.flush_quad()?;
+            }
+        }
+    }
+}
+
+/// If the input is armored text (after optional blank space it starts with
+/// `-----`), decode it; otherwise hand the bytes through untouched.
+fn dearmor(mut r: Box<dyn Read>) -> Result<Box<dyn Read>> {
+    let mut seen = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        if read_full(&mut *r, &mut b)? == 0 {
+            break;
+        }
+        seen.push(b[0]);
+        if !b[0].is_ascii_whitespace() {
+            break;
+        }
+    }
+    let chained = io::Cursor::new(seen.clone()).chain(r);
+    Ok(if seen.last() == Some(&b'-') {
+        Box::new(ArmorReader::new(BufReader::new(chained)))
+    } else {
+        Box::new(chained)
+    })
 }
 
 // ---------- shred ----------
@@ -2743,6 +3009,104 @@ mod tests {
             std::os::unix::fs::symlink(&f, &l).unwrap();
             assert!(check_shred_target(&l, &root.join("o.enc")).is_err());
         }
+    }
+
+    fn armored(data: &[u8]) -> String {
+        let mut out = Vec::new();
+        let mut aw = ArmorWriter::new(&mut out);
+        aw.write_all(data).unwrap();
+        aw.finish().unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn unarmored(text: &str) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        ArmorReader::new(text.as_bytes()).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn armor_roundtrips_every_length_and_matches_base64() {
+        assert_eq!(
+            armored(b"foobar"),
+            format!("{ARMOR_BEGIN}\nZm9vYmFy\n{ARMOR_END}\n")
+        );
+        assert!(armored(b"fo").contains("\nZm8=\n"));
+        assert!(armored(b"f").contains("\nZg==\n"));
+        for n in (0..200).chain([1000, 4097]) {
+            let data: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let text = armored(&data);
+            assert!(
+                text.lines()
+                    .all(|l| l.len() <= ARMOR_LINE.max(ARMOR_BEGIN.len()))
+            );
+            assert_eq!(unarmored(&text).unwrap(), data, "len {n}");
+        }
+    }
+
+    #[test]
+    fn armor_reader_tolerates_rewrapping_and_crlf_but_not_damage() {
+        let data = b"hello armored world, this is long enough to wrap".to_vec();
+        let text = armored(&data);
+        let crlf = text.replace('\n', "\r\n");
+        assert_eq!(unarmored(&crlf).unwrap(), data);
+        let body: String = text.lines().filter(|l| !l.starts_with("-----")).collect();
+        let rewrapped = format!(
+            "\n  {ARMOR_BEGIN}\n{}\n{}\n{ARMOR_END}\n\n\n",
+            &body[..7],
+            &body[7..]
+        );
+        assert_eq!(unarmored(&rewrapped).unwrap(), data);
+
+        let cut = text.replace(&format!("{ARMOR_END}\n"), "");
+        assert!(unarmored(&cut).is_err()); // END missing
+        assert!(unarmored(&text.replacen(ARMOR_BEGIN, "-----BEGIN OTHER-----", 1)).is_err());
+        assert!(unarmored(&format!("{text}trailing")).is_err());
+        assert!(unarmored(&text.replacen('h', "!", 1).replacen("aGVs", "aG!s", 1)).is_err());
+        assert!(unarmored(&format!("{ARMOR_BEGIN}\nZg=\n{ARMOR_END}\n")).is_err()); // short padding
+        assert!(unarmored(&format!("{ARMOR_BEGIN}\nZh==\n{ARMOR_END}\n")).is_err()); // stray bits
+        assert!(unarmored(&format!("{ARMOR_BEGIN}\nZg==Zg==\n{ARMOR_END}\n")).is_err());
+        assert!(unarmored(&format!("{ARMOR_BEGIN}\nZg===\n{ARMOR_END}\n")).is_err());
+        assert_eq!(
+            unarmored(&format!("{ARMOR_BEGIN}\nZg=\n=\n{ARMOR_END}\n")).unwrap(),
+            b"f"
+        );
+        assert!(unarmored(&format!("{ARMOR_BEGIN}\nZm9\n{ARMOR_END}\n")).is_err()); // partial group
+    }
+
+    #[test]
+    fn armored_files_decrypt_and_are_detected_automatically() {
+        let (sk, pk) = hybrid_pair();
+        let mut ct = Vec::new();
+        {
+            let mut aw = ArmorWriter::new(&mut ct);
+            encrypt(&[pk], &mut &b"secret message"[..], &mut aw).unwrap();
+            aw.finish().unwrap();
+        }
+        let text = String::from_utf8(ct.clone()).unwrap();
+        assert!(text.starts_with(ARMOR_BEGIN));
+        let mut plain = Vec::new();
+        let mut r = dearmor(Box::new(io::Cursor::new(ct))).unwrap();
+        let mut buf = Vec::new();
+        r.read_to_end(&mut buf).unwrap();
+        decrypt(&sk, &mut &buf[..], &mut plain).unwrap();
+        assert_eq!(plain, b"secret message");
+
+        // a binary file passes through unchanged, so does a leading-space one
+        for raw in [&b"PQC\x04\x01rest"[..], b"  \nPQC\x04"] {
+            let mut r = dearmor(Box::new(io::Cursor::new(raw.to_vec()))).unwrap();
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, raw);
+        }
+        // damage inside the armor is caught by the AEAD
+        let mut bad = text.clone().into_bytes();
+        let i = text.find('\n').unwrap() + 30;
+        bad[i] = if bad[i] == b'A' { b'B' } else { b'A' };
+        let mut r = dearmor(Box::new(io::Cursor::new(bad))).unwrap();
+        let mut buf = Vec::new();
+        let ok = r.read_to_end(&mut buf).is_ok() && dec(&sk, &buf).is_ok();
+        assert!(!ok);
     }
 
     #[test]

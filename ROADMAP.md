@@ -17,7 +17,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [x] Detached signatures: `sign` writes a separate `.sig` file, `verify` checks it
 - [ ] Sign and encrypt in one step: `encrypt --sign-with` for authenticated senders
 - [ ] Hybrid signatures (Ed25519 + ML-DSA-65)
-- [ ] ASCII-armored ciphertext (`--armor`) for pasting into email or chat
+- [x] ASCII-armored ciphertext (`--armor`) for pasting into email or chat
 - [x] Passphrase-only mode: symmetric encryption with no keypair
 - [x] Folder support: encrypt and decrypt a directory (tar streaming)
 - [ ] Recipients: load from a file, optionally hide recipient identity

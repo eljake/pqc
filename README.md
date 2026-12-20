@@ -135,6 +135,9 @@ pqc encrypt --key alice.pub -o photos.enc photos/        # a whole folder
 # several recipients: any one of them can decrypt
 pqc encrypt -k alice.pub -k bob.pub -o notes.txt.enc notes.txt
 
+# as text, to paste into an email or chat
+pqc encrypt -k alice.pub --armor -o notes.txt.asc notes.txt
+
 # no keypair: encrypt with a passphrase only
 pqc encrypt --passphrase -o notes.txt.enc notes.txt
 ```
@@ -145,6 +148,7 @@ pqc encrypt --passphrase -o notes.txt.enc notes.txt
 | `-p, --passphrase` | Encrypt with a passphrase instead of a public key (not combinable with `-k`) |
 | `-o, --output <FILE>` | Output file (default: stdout; `-` means stdout) |
 | `-t, --text <TEXT>` | Encrypt this text instead of a file or stdin |
+| `-a, --armor` | Write the ciphertext as text (see [ASCII armor](#ascii-armor)) |
 | `--shred` | After a successful encryption, overwrite and delete the input (see [Shredding the input](#shredding-the-input)); needs an input and `-o FILE` |
 | `[INPUT]` | Input file or folder (default: stdin; `-` means stdin) |
 
@@ -177,6 +181,26 @@ Argon2id only slows that down. It is not post-quantum in the same way as the
 key modes: Argon2id and ChaCha20-Poly1305 with a 256-bit key are generally
 believed to stay safe against quantum attack, but there is no KEM here, only
 the passphrase's own entropy.
+
+### ASCII armor
+
+`encrypt --armor` writes the ciphertext as text instead of binary, so it can be
+pasted into an email or chat message, or printed to the terminal:
+
+```
+-----BEGIN PQC ENCRYPTED FILE-----
+UFFDBAIo5BvfTOfQs0/fasvyyUVY8XGdM4gF0DUQeoVFnOOML0eog1IJYrtEgkRj
+...
+-----END PQC ENCRYPTED FILE-----
+```
+
+`decrypt` recognises armored input by itself, from a file or stdin, so there is
+no matching option. It works with keys, with `--passphrase` and with folders.
+The body is the normal binary file in base64 (64 characters a line), which makes
+it a third bigger. Line breaks and blank lines do not matter, so text that a mail
+program re-wrapped still decodes. A missing `END` line is an error, and damage
+is caught by the same authentication as in the binary form. Only one armored
+block per input is accepted.
 
 ### Shredding the input
 
@@ -326,6 +350,9 @@ entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B)
 - The whole header (magic, version, mode and KEM data) is bound to every chunk as AAD.
 - The last chunk is always shorter than a full chunk (possibly empty), so
   dropping trailing chunks is detected, even at a chunk boundary.
+
+- Armor is a transport wrapper, not part of the format: the base64 body is exactly
+  the binary file described above, so the version and mode bytes are unchanged.
 
 ## Dependencies
 
