@@ -27,6 +27,11 @@
 //! Signatures: ML-DSA-65 (FIPS 204) over the SHA-512 digest of the file, with
 //! the context string `SIGN_CTX`; detached, text-encoded, randomised.
 //!
+//! Signed encryption (mode flag 0x40): the encrypted plaintext ends with the
+//! signer's verifying key and an ML-DSA-65 signature (context `SIGN_ENC_CTX`)
+//! over SHA-512(header) | SHA-512(data), so a signature belongs to one
+//! encryption and cannot be lifted into another file.
+//!
 //! Secret keys are stored as seeds (ML-KEM 64 B [+ X25519 32 B]), by default
 //! encrypted with a passphrase (Argon2id -> ChaCha20-Poly1305). Output files
 //! are written to a temporary file and renamed only after success, so a failed
@@ -63,6 +68,11 @@ const MODE_PASS: u8 = 4; // passphrase only, no keypair
 const PASS_INFO: &[u8] = b"pqc-tool v4 passphrase file key";
 const PASS_MEM_KIB: u32 = 256 * 1024;
 const FLAG_ARCHIVE: u8 = 0x80; // mode bit: the plaintext is a tar archive of a folder
+const FLAG_SIGNED: u8 = 0x40; // mode bit: the plaintext ends in the sender's key and signature
+const SIGN_ENC_CTX: &[u8] = b"pqc-tool v1 signed encryption";
+const SIGN_PK_LEN: usize = 1952; // ML-DSA-65 verifying key
+const SIG_LEN: usize = 3309; // ML-DSA-65 signature
+const TRAILER_LEN: usize = SIGN_PK_LEN + SIG_LEN;
 const KIND_PQ: u8 = 1;
 const KIND_HYBRID: u8 = 2;
 const MAX_RECIPIENTS: usize = 1000;
@@ -188,6 +198,10 @@ enum Cmd {
         /// and copy-on-write file systems; see the README
         #[arg(long, requires = "input", requires = "output", conflicts_with = "text")]
         shred: bool,
+        /// Also sign with this signing key (.sec, from `keygen --sign`), so
+        /// recipients can tell who sent the file. See `decrypt --verify-with`
+        #[arg(long)]
+        sign_with: Option<PathBuf>,
         /// Write the ciphertext as text (base64 between BEGIN/END lines) for
         /// pasting into email or chat. `decrypt` reads either form
         #[arg(short, long)]
@@ -199,6 +213,9 @@ enum Cmd {
         /// Your secret key (.sec); omit for a passphrase-encrypted file
         #[arg(short, long)]
         key: Option<PathBuf>,
+        /// Require the file to be signed by this signer's public key (.pub)
+        #[arg(long)]
+        verify_with: Option<PathBuf>,
         /// Input file (default: stdin)
         input: Option<PathBuf>,
         /// Output file (default: stdout); for an encrypted folder, the new
@@ -255,8 +272,24 @@ fn run() -> Result<()> {
             output,
             text,
             shred,
+            sign_with,
             armor,
         } => {
+            let signer = match &sign_with {
+                Some(path) => match read_secret(path)? {
+                    SecKey::Sign(sk) => Some(sk),
+                    _ => {
+                        return Err(
+                            "--sign-with needs a signing key (made by `keygen --sign`)".into()
+                        );
+                    }
+                },
+                None => None,
+            };
+            let opts = Opts {
+                archive: false,
+                signer: signer.as_ref(),
+            };
             if shred {
                 check_shred_target(
                     input.as_deref().expect("required by clap"),
@@ -283,10 +316,10 @@ fn run() -> Result<()> {
                 let mut w = open_out(output.as_deref(), !armor, false)?;
                 if armor {
                     let mut aw = ArmorWriter::new(&mut w);
-                    encrypt_dir(rcpt, dir, &mut aw)?;
+                    encrypt_dir(rcpt, dir, opts.signer, &mut aw)?;
                     aw.finish()?;
                 } else {
-                    encrypt_dir(rcpt, dir, &mut w)?;
+                    encrypt_dir(rcpt, dir, opts.signer, &mut w)?;
                 }
                 if shred {
                     w.finish_durable()?;
@@ -301,10 +334,10 @@ fn run() -> Result<()> {
             let mut w = open_out(output.as_deref(), !armor, false)?;
             if armor {
                 let mut aw = ArmorWriter::new(&mut w);
-                encrypt_to(rcpt, false, &mut r, &mut aw)?;
+                encrypt_to(rcpt, opts, &mut r, &mut aw)?;
                 aw.finish()?;
             } else {
-                encrypt_to(rcpt, false, &mut r, &mut w)?;
+                encrypt_to(rcpt, opts, &mut r, &mut w)?;
             }
             if shred {
                 drop(r); // release the input before overwriting it
@@ -340,7 +373,20 @@ fn run() -> Result<()> {
             println!("{}", fingerprint(&read_public(&key)?));
             Ok(())
         }
-        Cmd::Decrypt { key, input, output } => {
+        Cmd::Decrypt {
+            key,
+            verify_with,
+            input,
+            output,
+        } => {
+            if verify_with.is_some() && output.as_deref().is_none_or(|p| p == Path::new("-")) {
+                return Err(
+                    "--verify-with needs -o: the signature is checked after the data, \
+                            so nothing is released before it passes"
+                        .into(),
+                );
+            }
+            let expect = verify_with.as_deref().map(read_public).transpose()?;
             let sk = key.as_deref().map(read_secret).transpose()?;
             let ask = || passphrase(false);
             let unlock = match &sk {
@@ -353,11 +399,17 @@ fn run() -> Result<()> {
                 let dest = output.as_deref().filter(|p| *p != Path::new("-")).ok_or(
                     "this file holds an encrypted folder; use -o DIR to say where to unpack it",
                 )?;
-                extract_archive(&cipher, &header, &mut r, dest)
+                report_signature(
+                    extract_archive(&cipher, &header, &mut r, dest, expect.as_ref())?,
+                    expect.is_some(),
+                );
+                Ok(())
             } else {
                 let mut w = open_out(output.as_deref(), false, true)?;
-                decrypt_stream(&cipher, &header, &mut r, &mut w)?;
-                w.finish()
+                let signer = decrypt_signed(&cipher, &header, &mut r, &mut w, expect.as_ref())?;
+                w.finish()?;
+                report_signature(signer, expect.is_some());
+                Ok(())
             }
         }
     }
@@ -603,7 +655,21 @@ fn encrypt(pks: &[PubKey], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
 /// Like `encrypt`; `archive` marks the plaintext as a tar archive of a folder.
 #[cfg(test)]
 fn encrypt_with(pks: &[PubKey], archive: bool, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
-    encrypt_to(Recip::Keys(pks), archive, r, w)
+    let opts = Opts {
+        archive,
+        signer: None,
+    };
+    encrypt_to(Recip::Keys(pks), opts, r, w)
+}
+
+/// How a file is written, besides who it is for.
+#[derive(Clone, Copy, Default)]
+struct Opts<'a> {
+    /// The plaintext is a tar archive of a folder.
+    archive: bool,
+    /// Sign the plaintext with this key; the signature travels inside the
+    /// encrypted stream.
+    signer: Option<&'a SigningKey<MlDsa65>>,
 }
 
 /// Who a file is encrypted to.
@@ -634,8 +700,13 @@ fn pass_cipher(pass: &str, salt: &[u8]) -> Result<ChaCha20Poly1305> {
     Ok(cipher_from(&key))
 }
 
-fn encrypt_to(rcpt: Recip, archive: bool, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
-    let flag = if archive { FLAG_ARCHIVE } else { 0 };
+fn encrypt_to(rcpt: Recip, opts: Opts, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    let flag = if opts.archive { FLAG_ARCHIVE } else { 0 }
+        | if opts.signer.is_some() {
+            FLAG_SIGNED
+        } else {
+            0
+        };
     let pks = match rcpt {
         Recip::Keys(pks) => pks,
         Recip::Pass(pass) => {
@@ -645,7 +716,7 @@ fn encrypt_to(rcpt: Recip, archive: bool, r: &mut dyn Read, w: &mut dyn Write) -
             header.extend_from_slice(&salt);
             let cipher = pass_cipher(pass, &salt)?;
             w.write_all(&header)?;
-            return encrypt_stream(&cipher, &header, r, w);
+            return encrypt_stream(&cipher, &header, opts.signer, r, w);
         }
     };
     if pks.is_empty() {
@@ -688,7 +759,7 @@ fn encrypt_to(rcpt: Recip, archive: bool, r: &mut dyn Read, w: &mut dyn Write) -
         (header, cipher_from(&fk))
     };
     w.write_all(&header)?;
-    encrypt_stream(&cipher, &header, r, w)
+    encrypt_stream(&cipher, &header, opts.signer, r, w)
 }
 
 /// The fixed start of every file: magic, format version, mode.
@@ -702,9 +773,18 @@ fn file_header(mode: u8) -> Vec<u8> {
 fn encrypt_stream(
     cipher: &ChaCha20Poly1305,
     header: &[u8],
+    signer: Option<&SigningKey<MlDsa65>>,
     r: &mut dyn Read,
     w: &mut dyn Write,
 ) -> Result<()> {
+    let mut signed;
+    let r: &mut dyn Read = match signer {
+        Some(sk) => {
+            signed = SignedReader::new(r, sk, header);
+            &mut signed
+        }
+        None => r,
+    };
     let mut buf = vec![0u8; CHUNK];
     let mut counter = 0u64;
     loop {
@@ -734,7 +814,7 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     if archive {
         return Err("this file holds an encrypted folder; unpack it with `decrypt -o DIR`".into());
     }
-    decrypt_stream(&cipher, &header, r, w)
+    decrypt_signed(&cipher, &header, r, w, None).map(|_| ())
 }
 
 /// Read and open the header. Returns the payload cipher, the raw header (the
@@ -763,7 +843,7 @@ fn read_header(unlock: Unlock, r: &mut dyn Read) -> Result<(ChaCha20Poly1305, Ve
         }
         header.push(mode[0]);
         archive = mode[0] & FLAG_ARCHIVE != 0;
-        mode[0] & !FLAG_ARCHIVE
+        mode[0] & !(FLAG_ARCHIVE | FLAG_SIGNED)
     } else if magic[..3] == *MAGIC_PREFIX {
         return Err(format!(
             "unsupported file format version {}: it was probably made by a newer pqc",
@@ -997,6 +1077,174 @@ fn check_output_outside(dir: &Path, output: Option<&Path>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+// ---------- sign and encrypt ----------
+
+/// What a sender signs: the whole header (so the signature belongs to this one
+/// encryption, not to the plaintext in general) and the SHA-512 of the data.
+fn signed_message(header: &[u8], data_digest: &[u8]) -> Vec<u8> {
+    let mut m = Sha512::digest(header).to_vec();
+    m.extend_from_slice(data_digest);
+    m
+}
+
+/// Passes the plaintext through and, at its end, appends the signer's public
+/// key and a signature over header and data. The encryption layer then
+/// encrypts all of it, so the signature is never visible outside.
+struct SignedReader<'a> {
+    inner: &'a mut dyn Read,
+    sk: &'a SigningKey<MlDsa65>,
+    header: &'a [u8],
+    hasher: Sha512,
+    trailer: Option<Vec<u8>>,
+    pos: usize,
+}
+
+impl<'a> SignedReader<'a> {
+    fn new(inner: &'a mut dyn Read, sk: &'a SigningKey<MlDsa65>, header: &'a [u8]) -> Self {
+        SignedReader {
+            inner,
+            sk,
+            header,
+            hasher: Sha512::new(),
+            trailer: None,
+            pos: 0,
+        }
+    }
+}
+
+impl Read for SignedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.trailer.is_none() {
+            let n = self.inner.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                self.hasher.update(&buf[..n]);
+                return Ok(n);
+            }
+            let digest = self.hasher.clone().finalize();
+            let sig = self
+                .sk
+                .expanded_key()
+                .sign_randomized(
+                    &signed_message(self.header, &digest),
+                    SIGN_ENC_CTX,
+                    &mut getrandom::SysRng,
+                )
+                .map_err(|_| io::Error::other("signing failed"))?;
+            let mut t = self.sk.verifying_key().to_bytes().to_vec();
+            t.extend_from_slice(sig.encode().as_slice());
+            debug_assert_eq!(t.len(), TRAILER_LEN);
+            self.trailer = Some(t);
+        }
+        let t = self.trailer.as_ref().expect("set above");
+        let n = buf.len().min(t.len() - self.pos);
+        buf[..n].copy_from_slice(&t[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Whether a header says the plaintext carries a sender signature.
+fn header_signed(header: &[u8]) -> bool {
+    header.len() > 4
+        && header[..3] == *MAGIC_PREFIX
+        && header[3] == FORMAT_VERSION
+        && header[4] & FLAG_SIGNED != 0
+}
+
+/// Forwards everything except the last `TRAILER_LEN` bytes, which it keeps back
+/// (and hashes nothing of), so the signature can be checked at the end.
+struct TrailerWriter<'a> {
+    inner: &'a mut dyn Write,
+    hold: Vec<u8>,
+    hasher: Sha512,
+}
+
+impl Write for TrailerWriter<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.hold.extend_from_slice(b);
+        if self.hold.len() > TRAILER_LEN {
+            let n = self.hold.len() - TRAILER_LEN;
+            self.hasher.update(&self.hold[..n]);
+            self.inner.write_all(&self.hold[..n])?;
+            self.hold.drain(..n);
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Decrypt the chunks to `w`. For a signed file the signature is checked once
+/// everything has been read, and the signer's fingerprint is returned. With
+/// `expect` the file must be signed by exactly that key.
+///
+/// The check comes after the data: when `w` is stdout the data has already been
+/// written by then. Files and folders are only put in place after it passes.
+fn decrypt_signed(
+    cipher: &ChaCha20Poly1305,
+    header: &[u8],
+    r: &mut dyn Read,
+    w: &mut dyn Write,
+    expect: Option<&PubKey>,
+) -> Result<Option<String>> {
+    let signed = header_signed(header);
+    let expected = match expect {
+        Some(PubKey::Sign(vk)) => Some(vk),
+        Some(_) => {
+            return Err("--verify-with needs the signer's signing public key (.pub)".into());
+        }
+        None => None,
+    };
+    if !signed {
+        if expect.is_some() {
+            return Err("this file is not signed, but --verify-with was given".into());
+        }
+        decrypt_stream(cipher, header, r, w)?;
+        return Ok(None);
+    }
+    let mut tw = TrailerWriter {
+        inner: w,
+        hold: Vec::new(),
+        hasher: Sha512::new(),
+    };
+    decrypt_stream(cipher, header, r, &mut tw)?;
+    if tw.hold.len() != TRAILER_LEN {
+        return Err("signed file is malformed (no signature)".into());
+    }
+    let (pk_bytes, sig_bytes) = tw.hold.split_at(SIGN_PK_LEN);
+    let enc = pk_bytes.try_into().expect("length checked");
+    let vk = VerifyingKey::<MlDsa65>::decode(&enc);
+    let fp = fingerprint(&PubKey::Sign(vk.clone()));
+    if let Some(want) = expected
+        && want.to_bytes() != vk.to_bytes()
+    {
+        return Err(format!(
+            "signed by a different key than --verify-with (the file's signer is {fp})"
+        )
+        .into());
+    }
+    let sig = Signature::<MlDsa65>::try_from(sig_bytes).map_err(|_| "signature is malformed")?;
+    let m = signed_message(header, &tw.hasher.finalize());
+    if !vk.verify_with_context(&m, SIGN_ENC_CTX, &sig) {
+        return Err(
+            "signature is INVALID: the file was altered, or the signature is forged".into(),
+        );
+    }
+    Ok(Some(fp))
+}
+
+fn report_signature(signer: Option<String>, checked: bool) {
+    match (signer, checked) {
+        (Some(fp), true) => eprintln!("signature valid, signed by {fp}"),
+        (Some(fp), false) => eprintln!(
+            "note: signed by {fp}. The signature is valid, but nobody has checked who that is: \
+             compare it with the sender's fingerprint, or use --verify-with"
+        ),
+        _ => {}
+    }
 }
 
 // ---------- ASCII armor ----------
@@ -1377,7 +1625,12 @@ fn tar_dir<W: Write>(dir: &Path, w: W) -> Result<()> {
 /// Encrypt a folder: it is archived on a second thread and the archive is
 /// encrypted as it is produced. If archiving fails, the ciphertext is left
 /// without a valid final chunk, so it cannot be mistaken for a complete one.
-fn encrypt_dir(rcpt: Recip, dir: &Path, w: &mut dyn Write) -> Result<()> {
+fn encrypt_dir(
+    rcpt: Recip,
+    dir: &Path,
+    signer: Option<&SigningKey<MlDsa65>>,
+    w: &mut dyn Write,
+) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(4);
     let done_tx = tx.clone();
     thread::scope(|s| {
@@ -1396,7 +1649,11 @@ fn encrypt_dir(rcpt: Recip, dir: &Path, w: &mut dyn Write) -> Result<()> {
             res
         });
         let mut reader = ChanReader::new(rx);
-        let enc = encrypt_to(rcpt, true, &mut reader, w);
+        let opts = Opts {
+            archive: true,
+            signer,
+        };
+        let enc = encrypt_to(rcpt, opts, &mut reader, w);
         drop(reader); // unblock the producer if encryption stopped early
         let archived = producer.join().map_err(|_| "archiving thread panicked")?;
         enc?;
@@ -1448,7 +1705,8 @@ fn extract_archive(
     header: &[u8],
     r: &mut dyn Read,
     dest: &Path,
-) -> Result<()> {
+    expect: Option<&PubKey>,
+) -> Result<Option<String>> {
     if fs::symlink_metadata(dest).is_ok() {
         return Err(format!("{}: already exists", dest.display()).into());
     }
@@ -1469,13 +1727,13 @@ fn extract_archive(
 
     let (tx, rx) = mpsc::sync_channel(4);
     let done_tx = tx.clone();
-    thread::scope(|s| {
+    let signer = thread::scope(|s| {
         let tmp = &tmp;
         let consumer =
             s.spawn(move || unpack_tar(ChanReader::new(rx), tmp).map_err(|e| e.to_string()));
-        let dec = decrypt_stream(cipher, header, r, &mut ChanWriter(tx));
+        let dec = decrypt_signed(cipher, header, r, &mut ChanWriter(tx), expect);
         let _ = done_tx.send(match &dec {
-            Ok(()) => Msg::Done,
+            Ok(_) => Msg::Done,
             Err(e) => Msg::Failed(e.to_string()),
         });
         let unpacked = consumer.join().map_err(|_| "unpacking thread panicked")?;
@@ -1486,7 +1744,7 @@ fn extract_archive(
     })?;
     fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     guard.0 = None;
-    Ok(())
+    Ok(signer)
 }
 
 // ---------- keys ----------
@@ -2171,7 +2429,7 @@ mod tests {
 
     fn pass_enc(pass: &str, data: &[u8]) -> Vec<u8> {
         let mut ct = Vec::new();
-        encrypt_to(Recip::Pass(pass), false, &mut &data[..], &mut ct).unwrap();
+        encrypt_to(Recip::Pass(pass), Opts::default(), &mut &data[..], &mut ct).unwrap();
         ct
     }
 
@@ -2373,7 +2631,7 @@ mod tests {
             ct.extend_from_slice(&part);
             let header = ct.clone();
             let data = vec![9u8; CHUNK + 7];
-            encrypt_stream(&cipher, &header, &mut &data[..], &mut ct).unwrap();
+            encrypt_stream(&cipher, &header, None, &mut &data[..], &mut ct).unwrap();
             assert_eq!(dec(&sk, &ct).unwrap(), data);
         }
     }
@@ -2744,14 +3002,14 @@ mod tests {
 
     fn enc_dir(pks: &[PubKey], dir: &Path) -> Result<Vec<u8>> {
         let mut ct = Vec::new();
-        encrypt_dir(Recip::Keys(pks), dir, &mut ct).map(|_| ct)
+        encrypt_dir(Recip::Keys(pks), dir, None, &mut ct).map(|_| ct)
     }
 
     fn dec_dir(sk: &SecKey, ct: &[u8], dest: &Path) -> Result<()> {
         let mut r = ct;
         let (cipher, header, archive) = read_header(Unlock::Key(sk), &mut r)?;
         assert!(archive);
-        extract_archive(&cipher, &header, &mut r, dest)
+        extract_archive(&cipher, &header, &mut r, dest, None).map(|_| ())
     }
 
     #[test]
@@ -2820,7 +3078,7 @@ mod tests {
         assert!(read_header(Unlock::Key(&sk2), &mut r).is_ok()); // flag is read...
         let dest = root.join("out");
         let (cipher, header, _) = read_header(Unlock::Key(&sk2), &mut &t[..]).unwrap();
-        assert!(extract_archive(&cipher, &header, &mut &t[header.len()..], &dest).is_err()); // ...but AAD mismatch
+        assert!(extract_archive(&cipher, &header, &mut &t[header.len()..], &dest, None).is_err()); // ...but AAD mismatch
         assert!(!dest.exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -2955,7 +3213,7 @@ mod tests {
         }
         let (sk, pk) = hybrid_pair();
         let mut ct = Vec::new();
-        assert!(encrypt_dir(Recip::Keys(&[pk]), &root.join("src"), &mut ct).is_err());
+        assert!(encrypt_dir(Recip::Keys(&[pk]), &root.join("src"), None, &mut ct).is_err());
         // whatever was written must not decrypt (no valid final chunk)
         assert!(dec_dir_or_err(&sk, &ct, &root.join("out")));
         assert!(!root.join("out").exists());
@@ -2966,7 +3224,9 @@ mod tests {
         let mut r = ct;
         match read_header(Unlock::Key(sk), &mut r) {
             Err(_) => true,
-            Ok((cipher, header, _)) => extract_archive(&cipher, &header, &mut r, dest).is_err(),
+            Ok((cipher, header, _)) => {
+                extract_archive(&cipher, &header, &mut r, dest, None).is_err()
+            }
         }
     }
 
@@ -3107,6 +3367,173 @@ mod tests {
         let mut buf = Vec::new();
         let ok = r.read_to_end(&mut buf).is_ok() && dec(&sk, &buf).is_ok();
         assert!(!ok);
+    }
+
+    fn signing_sk() -> (SigningKey<MlDsa65>, PubKey) {
+        let (sk, pk) = sign_pair();
+        let SecKey::Sign(sk) = sk else { unreachable!() };
+        (sk, pk)
+    }
+
+    fn enc_signed(pk: &PubKey, sk: &SigningKey<MlDsa65>, data: &[u8]) -> Vec<u8> {
+        let mut ct = Vec::new();
+        let opts = Opts {
+            archive: false,
+            signer: Some(sk),
+        };
+        encrypt_to(
+            Recip::Keys(std::slice::from_ref(pk)),
+            opts,
+            &mut &data[..],
+            &mut ct,
+        )
+        .unwrap();
+        ct
+    }
+
+    /// Decrypt with a secret key, optionally requiring a signer.
+    fn dec_signed(
+        sk: &SecKey,
+        ct: &[u8],
+        expect: Option<&PubKey>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let mut r = ct;
+        let (cipher, header, _) = read_header(Unlock::Key(sk), &mut r)?;
+        let mut out = Vec::new();
+        let who = decrypt_signed(&cipher, &header, &mut r, &mut out, expect)?;
+        Ok((out, who))
+    }
+
+    #[test]
+    fn signed_encryption_roundtrips_and_names_the_signer() {
+        let (esk, epk) = hybrid_pair();
+        let (ssk, spk) = signing_sk();
+        for n in [0usize, 1, 100, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 7] {
+            let data: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let ct = enc_signed(&epk, &ssk, &data);
+            assert_eq!(ct[4] & FLAG_SIGNED, FLAG_SIGNED);
+            let (out, who) = dec_signed(&esk, &ct, None).unwrap();
+            assert_eq!(out, data, "len {n}");
+            assert_eq!(who, Some(fingerprint(&spk)));
+            let (out, who) = dec_signed(&esk, &ct, Some(&spk)).unwrap();
+            assert_eq!(out, data);
+            assert!(who.is_some());
+        }
+    }
+
+    #[test]
+    fn signed_encryption_rejects_the_wrong_signer_and_unsigned_files() {
+        let (esk, epk) = hybrid_pair();
+        let (ssk, _spk) = signing_sk();
+        let (_other_sk, other_pk) = signing_sk();
+        let ct = enc_signed(&epk, &ssk, b"from alice");
+        let err = dec_signed(&esk, &ct, Some(&other_pk))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("different key"), "{err}");
+        // an encryption key is not a signer
+        assert!(dec_signed(&esk, &ct, Some(&epk)).is_err());
+        // an unsigned file fails when a signer is demanded
+        let plain = enc(&epk, b"anyone");
+        assert!(dec_signed(&esk, &plain, Some(&other_pk)).is_err());
+        assert_eq!(dec_signed(&esk, &plain, None).unwrap().1, None);
+    }
+
+    #[test]
+    fn signed_files_detect_tampering_truncation_and_flag_stripping() {
+        let (esk, epk) = hybrid_pair();
+        let (ssk, spk) = signing_sk();
+        let ct = enc_signed(&epk, &ssk, &vec![9u8; CHUNK + 10]);
+        for i in [4, 40, 2000, ct.len() / 2, ct.len() - 1] {
+            let mut t = ct.clone();
+            t[i] ^= 1;
+            assert!(dec_signed(&esk, &t, Some(&spk)).is_err(), "byte {i}");
+        }
+        assert!(dec_signed(&esk, &ct[..ct.len() - 1], Some(&spk)).is_err());
+        // clearing the flag changes the AAD, so the file no longer opens
+        let mut t = ct.clone();
+        t[4] &= !FLAG_SIGNED;
+        assert!(dec_signed(&esk, &t, None).is_err());
+    }
+
+    #[test]
+    fn signatures_are_bound_to_one_encryption() {
+        // The recipient re-encrypts what they received, with the trailer that
+        // came with it, for someone else: the signature must not carry over.
+        let (esk, epk) = hybrid_pair();
+        let (ssk, _) = signing_sk();
+        let data = b"signed by alice, for bob only";
+        let ct = enc_signed(&epk, &ssk, data);
+
+        let mut r = &ct[..];
+        let (cipher, header, _) = read_header(Unlock::Key(&esk), &mut r).unwrap();
+        let mut raw = Vec::new();
+        decrypt_stream(&cipher, &header, &mut r, &mut raw).unwrap(); // data | trailer
+        assert_eq!(raw.len(), data.len() + TRAILER_LEN);
+
+        let (esk2, epk2) = pq_pair();
+        let mut forged = Vec::new();
+        let mut h = file_header(MODE_PQ | FLAG_SIGNED);
+        let (_, part, c) = encapsulate(&epk2).unwrap();
+        h.extend_from_slice(&part);
+        forged.extend_from_slice(&h);
+        encrypt_stream(&c, &h, None, &mut &raw[..], &mut forged).unwrap();
+        let err = dec_signed(&esk2, &forged, None).unwrap_err().to_string();
+        assert!(err.contains("INVALID"), "{err}");
+    }
+
+    #[test]
+    fn signed_passphrase_files_and_folders_work() {
+        let (ssk, spk) = signing_sk();
+        let ask = || Ok(Zeroizing::new("correct horse battery".to_string()));
+
+        let mut ct = Vec::new();
+        let opts = Opts {
+            archive: false,
+            signer: Some(&ssk),
+        };
+        encrypt_to(
+            Recip::Pass("correct horse battery"),
+            opts,
+            &mut &b"hi"[..],
+            &mut ct,
+        )
+        .unwrap();
+        let mut r = &ct[..];
+        let (cipher, header, _) = read_header(Unlock::Pass(&ask), &mut r).unwrap();
+        let mut out = Vec::new();
+        let who = decrypt_signed(&cipher, &header, &mut r, &mut out, Some(&spk)).unwrap();
+        assert_eq!(out, b"hi");
+        assert!(who.is_some());
+
+        let (esk, epk) = hybrid_pair();
+        let root = scratch("signed-folder");
+        let src = root.join("src");
+        sample_folder(&src);
+        let mut ct = Vec::new();
+        encrypt_dir(
+            Recip::Keys(std::slice::from_ref(&epk)),
+            &src,
+            Some(&ssk),
+            &mut ct,
+        )
+        .unwrap();
+        let mut r = &ct[..];
+        let (cipher, header, archive) = read_header(Unlock::Key(&esk), &mut r).unwrap();
+        assert!(archive);
+        let dest = root.join("out");
+        let who = extract_archive(&cipher, &header, &mut r, &dest, Some(&spk)).unwrap();
+        assert!(who.is_some());
+        assert_eq!(tree(&src), tree(&dest));
+
+        // wrong signer: nothing is put in place
+        let (_, other) = signing_sk();
+        let dest2 = root.join("out2");
+        let mut r = &ct[..];
+        let (cipher, header, _) = read_header(Unlock::Key(&esk), &mut r).unwrap();
+        assert!(extract_archive(&cipher, &header, &mut r, &dest2, Some(&other)).is_err());
+        assert!(!dest2.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2); // src and out only
     }
 
     #[test]

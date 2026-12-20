@@ -15,7 +15,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
   - [ ] Simple keyring directory, `pqc keys list`, lookup by fingerprint
 - [x] Stdin/stdout streaming: make piping work cleanly
 - [x] Detached signatures: `sign` writes a separate `.sig` file, `verify` checks it
-- [ ] Sign and encrypt in one step: `encrypt --sign-with` for authenticated senders
+- [x] Sign and encrypt in one step: `encrypt --sign-with` for authenticated senders
 - [ ] Hybrid signatures (Ed25519 + ML-DSA-65)
 - [x] ASCII-armored ciphertext (`--armor`) for pasting into email or chat
 - [x] Passphrase-only mode: symmetric encryption with no keypair

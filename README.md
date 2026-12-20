@@ -135,6 +135,9 @@ pqc encrypt --key alice.pub -o photos.enc photos/        # a whole folder
 # several recipients: any one of them can decrypt
 pqc encrypt -k alice.pub -k bob.pub -o notes.txt.enc notes.txt
 
+# also sign, so the recipient knows it came from you
+pqc encrypt -k bob.pub --sign-with alice-sign.sec -o notes.txt.enc notes.txt
+
 # as text, to paste into an email or chat
 pqc encrypt -k alice.pub --armor -o notes.txt.asc notes.txt
 
@@ -148,6 +151,7 @@ pqc encrypt --passphrase -o notes.txt.enc notes.txt
 | `-p, --passphrase` | Encrypt with a passphrase instead of a public key (not combinable with `-k`) |
 | `-o, --output <FILE>` | Output file (default: stdout; `-` means stdout) |
 | `-t, --text <TEXT>` | Encrypt this text instead of a file or stdin |
+| `--sign-with <SEC>` | Also sign with a signing key (from `keygen --sign`); see [Sign and encrypt](#sign-and-encrypt) |
 | `-a, --armor` | Write the ciphertext as text (see [ASCII armor](#ascii-armor)) |
 | `--shred` | After a successful encryption, overwrite and delete the input (see [Shredding the input](#shredding-the-input)); needs an input and `-o FILE` |
 | `[INPUT]` | Input file or folder (default: stdin; `-` means stdin) |
@@ -181,6 +185,40 @@ Argon2id only slows that down. It is not post-quantum in the same way as the
 key modes: Argon2id and ChaCha20-Poly1305 with a 256-bit key are generally
 believed to stay safe against quantum attack, but there is no KEM here, only
 the passphrase's own entropy.
+
+### Sign and encrypt
+
+Encryption to a public key proves nothing about the sender: anyone can encrypt
+to Bob. `--sign-with` adds the sender's signature, made with a signing key
+(`keygen --sign`), so Bob can check who wrote the file.
+
+```sh
+pqc encrypt -k bob.pub --sign-with alice-sign.sec -o notes.txt.enc notes.txt
+pqc decrypt -k bob.sec --verify-with alice-sign.pub -o notes.txt notes.txt.enc
+```
+
+- The signature travels inside the encrypted data, so outsiders cannot see who
+  signed. The file grows by about 5.3 KB (the signer's public key and the
+  signature).
+- `--verify-with` requires the file to be signed by exactly that key. Without it,
+  `decrypt` still checks the signature, but only against the key stored in the
+  file, so all it can tell you is the signer's fingerprint. It prints that fingerprint with a note;
+  compare it with the one Alice gave you over another channel (`pqc fingerprint`).
+- The signature covers the whole file header as well as the data, so it belongs
+  to this one encryption. Bob cannot take Alice's signature and re-encrypt the
+  message to Carol as if Alice had sent it to her.
+- `--verify-with` needs `-o`. The signature is checked after the last byte, so
+  decrypted data must not appear on stdout before it passes. With `-o`, a file or
+  folder is put in place only once the signature is valid; a failure leaves
+  nothing behind. Without `--verify-with` on stdout, the data is written before
+  the signature is checked, as with any decryption to stdout.
+- It works with keys, `--passphrase`, folders, `--armor` and `--shred`. With
+  `--passphrase` and an encrypted signing key, both ask for the same
+  `PQC_PASSPHRASE` variable, so give the passphrases at the prompt.
+- It signs the contents, not the file name, and says nothing about when the file
+  was written. Bob can show a third party who sent a message only by revealing
+  the decrypted file and the signature in it.
+- Files made this way need this version or newer to decrypt.
 
 ### ASCII armor
 
@@ -317,6 +355,7 @@ mode 4 (passphrase): salt (16 B) | chunk*
 mode 3 (recipients): recipient count (u16, big-endian) | entry* | chunk*
 
 mode | 0x80: the plaintext is a tar archive of a folder, not a single file
+mode | 0x40: the plaintext ends with signer public key (1952 B) | ML-DSA-65 signature (3309 B)
 
 entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B), hybrid only]
         | ML-KEM-768 ciphertext (1088 B) | wrapped file key (32 B + 16 B tag)
@@ -351,6 +390,11 @@ entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B)
 - The last chunk is always shorter than a full chunk (possibly empty), so
   dropping trailing chunks is detected, even at a chunk boundary.
 
+- Signed files (flag 0x40): the signature is made over
+  `SHA-512(header) | SHA-512(data)` with ML-DSA-65 and the context
+  `"pqc-tool v1 signed encryption"`, and appended to the plaintext before
+  chunking, so it is encrypted and authenticated like the data. The header
+  carries the flag as AAD, so clearing it is detected.
 - Armor is a transport wrapper, not part of the format: the base64 body is exactly
   the binary file described above, so the version and mode bytes are unchanged.
 
