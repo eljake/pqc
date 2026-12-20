@@ -183,6 +183,11 @@ enum Cmd {
         /// Encrypt this text instead of a file/stdin
         #[arg(short, long, conflicts_with = "input")]
         text: Option<String>,
+        /// After a successful encryption, overwrite and delete the input file
+        /// or folder. Needs an input and -o FILE. Unreliable on SSDs, journaling
+        /// and copy-on-write file systems; see the README
+        #[arg(long, requires = "input", requires = "output", conflicts_with = "text")]
+        shred: bool,
     },
     /// Decrypt a file or an encrypted folder (or stdin) with a secret key,
     /// or with a passphrase when no key is given
@@ -245,7 +250,14 @@ fn run() -> Result<()> {
             input,
             output,
             text,
+            shred,
         } => {
+            if shred {
+                check_shred_target(
+                    input.as_deref().expect("required by clap"),
+                    output.as_deref().expect("required by clap"),
+                )?;
+            }
             let pks = key
                 .iter()
                 .map(|k| read_public(k))
@@ -265,14 +277,26 @@ fn run() -> Result<()> {
                 check_output_outside(dir, output.as_deref())?;
                 let mut w = open_out(output.as_deref(), true, false)?;
                 encrypt_dir(rcpt, dir, &mut w)?;
+                if shred {
+                    w.finish_durable()?;
+                    return shred_tree(dir);
+                }
                 return w.finish();
             }
-            let mut r: Box<dyn Read> = match (text, input) {
+            let mut r: Box<dyn Read> = match (text, &input) {
                 (Some(t), _) => Box::new(io::Cursor::new(t.into_bytes())),
                 (None, i) => open_in(i.as_deref())?,
             };
             let mut w = open_out(output.as_deref(), true, false)?;
             encrypt_to(rcpt, false, &mut r, &mut w)?;
+            if shred {
+                drop(r); // release the input before overwriting it
+                w.finish_durable()?;
+                let input = input.as_deref().expect("required by clap");
+                shred_file(input)?;
+                eprintln!("shredded {}", input.display());
+                return Ok(());
+            }
             w.finish()
         }
         Cmd::Passwd { key, no_passphrase } => {
@@ -958,6 +982,96 @@ fn check_output_outside(dir: &Path, output: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+// ---------- shred ----------
+
+/// Refuse a `--shred` that could destroy the only copy: the input must be a
+/// real file or folder (not a symlink) and the output must be somewhere else.
+fn check_shred_target(input: &Path, output: &Path) -> Result<()> {
+    if output == Path::new("-") {
+        return Err(
+            "--shred needs -o FILE: it will not delete the input after writing to stdout".into(),
+        );
+    }
+    if input == Path::new("-") {
+        return Err("--shred needs an input file or folder, not stdin".into());
+    }
+    let meta = fs::symlink_metadata(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{}: refusing to shred a symlink", input.display()).into());
+    }
+    let parent = match output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let (Ok(i), Ok(parent)) = (fs::canonicalize(input), fs::canonicalize(parent))
+        && let Some(name) = output.file_name()
+        && parent.join(name) == i
+    {
+        return Err("the output file is the input file; --shred would destroy the result".into());
+    }
+    Ok(())
+}
+
+/// Overwrite a file with random bytes, force it to disk, then delete it. This
+/// is best effort: SSDs, journaling and copy-on-write file systems and backups
+/// can keep old copies of the data.
+fn shred_file(path: &Path) -> Result<()> {
+    let err = |e: io::Error| format!("{}: {e}", path.display());
+    let len = fs::metadata(path).map_err(err)?.len();
+    let mut f = OpenOptions::new().write(true).open(path).map_err(err)?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(CHUNK as u64) as usize;
+        getrandom::fill(&mut buf[..n]).map_err(|e| e.to_string())?;
+        f.write_all(&buf[..n]).map_err(err)?;
+        left -= n as u64;
+    }
+    f.sync_all().map_err(err)?;
+    drop(f);
+    fs::remove_file(path).map_err(err)?;
+    Ok(())
+}
+
+/// Shred every regular file under `dir` and remove the folders. Anything that
+/// was not encrypted (symlinks, special files) is left alone, with a warning.
+fn shred_tree(dir: &Path) -> Result<()> {
+    let mut kept = false;
+    shred_walk(dir, &mut kept)?;
+    if kept {
+        eprintln!(
+            "warning: {} was not removed because it holds items that were not encrypted",
+            dir.display()
+        );
+    } else {
+        eprintln!("shredded {}", dir.display());
+    }
+    Ok(())
+}
+
+/// Returns after removing `dir` if nothing in it was kept; sets `kept` otherwise.
+fn shred_walk(dir: &Path, kept: &mut bool) -> Result<()> {
+    let mut local_kept = false;
+    for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let e = e?;
+        let path = e.path();
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            shred_walk(&path, &mut local_kept)?;
+        } else if ft.is_file() {
+            shred_file(&path)?;
+        } else {
+            local_kept = true;
+        }
+    }
+    if local_kept {
+        *kept = true;
+    } else {
+        fs::remove_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 fn add_dir<W: Write>(b: &mut tar::Builder<W>, path: &Path, rel: &Path) -> Result<()> {
     let mut entries = fs::read_dir(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -1553,6 +1667,21 @@ impl Write for Sink {
 }
 
 impl Sink {
+    /// Like `finish`, but also forces the file to disk, so that the input can
+    /// safely be destroyed afterwards.
+    fn finish_durable(self) -> Result<()> {
+        let dest = self.pending.as_ref().map(|(_, d)| d.clone());
+        self.finish()?;
+        if let Some(dest) = dest {
+            OpenOptions::new()
+                .write(true)
+                .open(&dest)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> Result<()> {
         self.w.flush()?;
         self.w = Box::new(io::sink()); // close the file before renaming
@@ -2572,6 +2701,47 @@ mod tests {
         match read_header(Unlock::Key(sk), &mut r) {
             Err(_) => true,
             Ok((cipher, header, _)) => extract_archive(&cipher, &header, &mut r, dest).is_err(),
+        }
+    }
+
+    #[test]
+    fn shred_removes_files_and_folders_but_keeps_unencrypted_items() {
+        let root = scratch("shred");
+        let f = root.join("a.txt");
+        fs::write(&f, vec![1u8; CHUNK + 3]).unwrap();
+        shred_file(&f).unwrap();
+        assert!(!f.exists());
+
+        let d = root.join("d");
+        sample_folder(&d);
+        shred_tree(&d).unwrap();
+        assert!(!d.exists());
+
+        #[cfg(unix)]
+        {
+            let d = root.join("e");
+            sample_folder(&d);
+            std::os::unix::fs::symlink("/nonexistent", d.join("link")).unwrap();
+            shred_tree(&d).unwrap();
+            assert!(fs::symlink_metadata(d.join("link")).is_ok()); // kept
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1); // everything else gone
+        }
+    }
+
+    #[test]
+    fn shred_refuses_dangerous_targets() {
+        let root = scratch("shred-refuse");
+        let f = root.join("a.txt");
+        fs::write(&f, b"x").unwrap();
+        assert!(check_shred_target(&f, Path::new("-")).is_err());
+        assert!(check_shred_target(Path::new("-"), &root.join("o")).is_err());
+        assert!(check_shred_target(&f, &f).is_err());
+        assert!(check_shred_target(&f, &root.join("o.enc")).is_ok());
+        #[cfg(unix)]
+        {
+            let l = root.join("l");
+            std::os::unix::fs::symlink(&f, &l).unwrap();
+            assert!(check_shred_target(&l, &root.join("o.enc")).is_err());
         }
     }
 

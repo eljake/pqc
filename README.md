@@ -145,6 +145,7 @@ pqc encrypt --passphrase -o notes.txt.enc notes.txt
 | `-p, --passphrase` | Encrypt with a passphrase instead of a public key (not combinable with `-k`) |
 | `-o, --output <FILE>` | Output file (default: stdout; `-` means stdout) |
 | `-t, --text <TEXT>` | Encrypt this text instead of a file or stdin |
+| `--shred` | After a successful encryption, overwrite and delete the input (see [Shredding the input](#shredding-the-input)); needs an input and `-o FILE` |
 | `[INPUT]` | Input file or folder (default: stdin; `-` means stdin) |
 
 With several `-k` options each recipient decrypts with their own secret key, and
@@ -176,6 +177,29 @@ Argon2id only slows that down. It is not post-quantum in the same way as the
 key modes: Argon2id and ChaCha20-Poly1305 with a 256-bit key are generally
 believed to stay safe against quantum attack, but there is no KEM here, only
 the passphrase's own entropy.
+
+### Shredding the input
+
+`encrypt --shred` removes the plaintext once the ciphertext is safely written:
+
+```sh
+pqc encrypt -k alice.pub --shred -o notes.txt.enc notes.txt
+```
+
+The ciphertext is written and forced to disk first; only then is the input
+overwritten with random bytes, synced and deleted. For a folder every file is
+overwritten and the folders are removed. If the encryption fails nothing is
+touched. It refuses stdin, `--text`, output to stdout, a symlink as input, and an
+output that is the input. Symlinks and special files inside a folder are not
+encrypted, so they are not deleted either; the folder is then kept, with a warning.
+
+**This is best effort, not a guarantee.** Overwriting a file in place does not
+reliably destroy the old data on SSDs (wear levelling), on journaling or
+copy-on-write file systems (APFS, btrfs, ZFS, and others), or when the file has
+been copied by snapshots, backups, cloud sync or the editor's temp files. Only
+full-disk encryption, or destroying the disk, gives real assurance. `--shred`
+does not verify that the ciphertext decrypts: check it first if the plaintext is
+irreplaceable.
 
 ### Encrypt a folder
 

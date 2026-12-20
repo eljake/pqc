@@ -22,7 +22,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [x] Folder support: encrypt and decrypt a directory (tar streaming)
 - [ ] Recipients: load from a file, optionally hide recipient identity
 - [ ] Seekable decryption: random access over the chunked format
-- [ ] Optional `--shred` after encrypting (unreliable on SSDs, document the caveat)
+- [x] Optional `--shred` after encrypting (unreliable on SSDs, document the caveat)
 
 ## Security
 
