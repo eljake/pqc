@@ -392,6 +392,56 @@ What it does not cover:
 - Hibernation writes all memory to disk regardless; use full-disk encryption.
 - Windows has no equivalent yet.
 
+## Benchmarks
+
+```sh
+cargo bench --features bench                 # everything, 8 MiB of data
+cargo bench --features bench -- encrypt      # only the cases with "encrypt" in the name
+cargo bench --features bench -- --quick      # short runs on 1 MiB, for a smoke test
+cargo bench --features bench -- --size 64    # 64 MiB of data
+```
+
+It times key generation, unlocking a passphrase-protected key, encrypting and
+decrypting with each kind of key, signing and verifying, armor and folders. There
+is no benchmark framework: each case runs for a time budget and the median and
+fastest run are printed. Results depend on the machine, so compare runs on the
+same one. For scale, on an Apple M5 (macOS, release build, 8 MiB of data):
+
+| Operation | Median | Throughput |
+| --- | ---: | ---: |
+| keygen hybrid (X25519 + ML-KEM-768) | 36.96 us | 27057.0 /s |
+| keygen ML-KEM-768 only | 28.58 us | 34985.8 /s |
+| keygen ML-DSA-65 signing | 118.38 us | 8447.7 /s |
+| unlock encrypted key (Argon2id 256 MiB) | 250.96 ms | 4.0 /s |
+| encrypt, hybrid key | 7.26 ms | 1102 MiB/s |
+| encrypt, ML-KEM-only key | 7.24 ms | 1104 MiB/s |
+| encrypt, several recipients | 8.12 ms | 985 MiB/s |
+| encrypt, hybrid key + signature | 11.47 ms | 697 MiB/s |
+| encrypt, passphrase (Argon2id + data) | 259.09 ms | 3.9 /s |
+| decrypt, hybrid key | 7.28 ms | 1099 MiB/s |
+| decrypt, ML-KEM-only key | 7.23 ms | 1106 MiB/s |
+| decrypt, hybrid key + verify signer | 11.42 ms | 700 MiB/s |
+| open header, key not among 5-10 recipients | 316.62 us | 3158.3 /s |
+| sign (ML-DSA-65, detached) | 4.50 ms | 1777 MiB/s |
+| verify (ML-DSA-65, detached) | 4.29 ms | 1865 MiB/s |
+| armor, encode | 14.70 ms | 544 MiB/s |
+| armor, decode | 139.64 ms | 57 MiB/s |
+| encrypt folder (200 files of 4 KiB) | 2.50 ms | 312 MiB/s |
+
+What this says:
+
+- Encryption and decryption run at about 1.1 GiB/s with ChaCha20-Poly1305, and
+  the hybrid key costs no more than the ML-KEM-only one: the key exchange is
+  microseconds, so file size decides the time. Each extra recipient adds about
+  0.1 ms.
+- Adding a signature makes large files take about 60 percent longer, because
+  the data is hashed with SHA-512 as well.
+- Anything involving a passphrase takes about a quarter of a second, all of it
+  Argon2id (256 MiB, 3 passes). That is deliberate: it is the cost an attacker
+  pays per guess.
+- Armor decoding is much slower than encoding. It is not a bottleneck for the
+  small texts it is meant for.
+
 ## Test vectors
 
 `cargo test` checks the implementation against known answers, not only against

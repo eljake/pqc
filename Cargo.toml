@@ -1,11 +1,28 @@
 [package]
 name = "pqc"
-version = "0.8.8"
+version = "0.8.9"
 edition = "2024"
 license = "GPL-3.0-only"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[lib]
+bench = false
+
+[[bin]]
+name = "pqc"
+path = "src/main.rs"
+bench = false
+
+[features]
+# Builds the hooks that `cargo bench --features bench` needs; not for users.
+bench = []
+
+[[bench]]
+name = "bench"
+harness = false
+required-features = ["bench"]
 
 [dependencies]
 argon2 = "0.6.0"

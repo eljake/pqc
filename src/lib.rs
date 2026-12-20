@@ -2638,6 +2638,275 @@ fn open_out(p: Option<&Path>, binary: bool, private: bool) -> Result<Sink> {
     }
 }
 
+// ---------- benchmark support ----------
+
+/// What `benches/bench.rs` measures, kept here because the program's internals
+/// are private. Built only with `--features bench`; not part of the program.
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+
+    /// Fixed keys and prepared inputs, so each measurement times one operation.
+    pub struct Setup {
+        hybrid: SecKey,
+        pq: SecKey,
+        sign: SecKey,
+        many: Vec<PubKey>,
+        hybrid_ct: Vec<u8>,
+        pq_ct: Vec<u8>,
+        multi_ct: Vec<u8>,
+        signed_ct: Vec<u8>,
+        sig: String,
+        sign_pk: PubKey,
+        wrapped: String,
+        data: Vec<u8>,
+        pub armored: Vec<u8>,
+        dir: PathBuf,
+    }
+
+    pub const PASSPHRASE: &str = "benchmark passphrase 123";
+
+    fn fixed_seed(b: u8) -> [u8; SEED_LEN] {
+        [b; SEED_LEN]
+    }
+
+    impl Setup {
+        /// `size` bytes of data, `recipients` public keys for the multi-recipient case.
+        pub fn new(size: usize, recipients: usize) -> Self {
+            let hybrid = SecKey::Hybrid(
+                parse_seed(&fixed_seed(1)).unwrap(),
+                Zeroizing::new([2u8; X_LEN]),
+            );
+            let pq = SecKey::Pq(parse_seed(&fixed_seed(3)).unwrap());
+            let sign = SecKey::Sign(SigningKey::<MlDsa65>::from_seed(
+                &ml_dsa::Seed::try_from(&[4u8; SIGN_SEED_LEN][..]).unwrap(),
+            ));
+            // different keys for each recipient
+            let many = (0..recipients)
+                .map(|i| {
+                    let mut seed = [0u8; SEED_LEN];
+                    seed[..8].copy_from_slice(&(i as u64 + 100).to_be_bytes());
+                    public_of(&SecKey::Hybrid(
+                        parse_seed(&seed).unwrap(),
+                        Zeroizing::new([i as u8 + 1; X_LEN]),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            // pseudo-random bytes: they must not compress or repeat
+            let mut state = 0x1234_5678_9abc_def0u64;
+            let data: Vec<u8> = (0..size)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 24) as u8
+                })
+                .collect();
+            let mut setup = Setup {
+                sign_pk: public_of(&sign),
+                hybrid,
+                pq,
+                sign,
+                many,
+                hybrid_ct: Vec::new(),
+                pq_ct: Vec::new(),
+                multi_ct: Vec::new(),
+                signed_ct: Vec::new(),
+                sig: String::new(),
+                wrapped: String::new(),
+                data,
+                armored: Vec::new(),
+                dir: PathBuf::new(),
+            };
+            setup.hybrid_ct = setup.encrypt_hybrid();
+            setup.pq_ct = setup.encrypt_pq();
+            setup.multi_ct = setup.encrypt_multi();
+            setup.signed_ct = setup.encrypt_signed();
+            setup.sig = setup.sign();
+            setup.armored = setup.armor();
+            let seed = [5u8; SEED_LEN + X_LEN];
+            setup.wrapped = wrap_secret(HYB_SEC_ENC_PREFIX, &seed, PASSPHRASE).unwrap();
+
+            // a small folder for the tar path: 200 files of 4 KiB
+            let dir = std::env::temp_dir().join(format!("pqc-bench-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            for d in 0..10 {
+                fs::create_dir_all(dir.join(format!("d{d}"))).unwrap();
+                for f in 0..20 {
+                    let at = (d * 20 + f) * 4096 % setup.data.len().max(4096 * 2);
+                    let end = (at + 4096).min(setup.data.len());
+                    fs::write(dir.join(format!("d{d}/f{f}")), &setup.data[at..end]).unwrap();
+                }
+            }
+            setup.dir = dir;
+            setup
+        }
+
+        pub fn len(&self) -> usize {
+            self.data.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.data.is_empty()
+        }
+
+        pub fn ciphertext_len(&self) -> usize {
+            self.hybrid_ct.len()
+        }
+
+        fn seal(&self, rcpt: &[PubKey], signer: Option<&SigningKey<MlDsa65>>) -> Vec<u8> {
+            let mut out = Vec::with_capacity(self.data.len() + 8192);
+            let opts = Opts {
+                archive: false,
+                signer,
+            };
+            encrypt_to(Recip::Keys(rcpt), opts, &mut &self.data[..], &mut out).unwrap();
+            out
+        }
+
+        fn open(&self, sk: &SecKey, ct: &[u8], expect: Option<&PubKey>) -> usize {
+            let mut r = ct;
+            let (cipher, header, _) = read_header(Unlock::Key(sk), &mut r).unwrap();
+            let mut out = Vec::with_capacity(ct.len());
+            decrypt_signed(&cipher, &header, &mut r, &mut out, expect).unwrap();
+            out.len()
+        }
+
+        // key generation
+        pub fn keygen_hybrid() -> usize {
+            let (dk, ek) = MlKem768::generate_keypair();
+            let mut xs = [0u8; X_LEN];
+            getrandom::fill(&mut xs).unwrap();
+            let xpk = XPublic::from(&XSecret::from(xs)).to_bytes();
+            public_key_text(&PubKey::Hybrid(ek, xpk)).len() + dk.to_seed().unwrap().len()
+        }
+
+        pub fn keygen_pq() -> usize {
+            let (dk, ek) = MlKem768::generate_keypair();
+            public_key_text(&PubKey::Pq(ek)).len() + dk.to_seed().unwrap().len()
+        }
+
+        pub fn keygen_sign() -> usize {
+            let sk = SigningKey::<MlDsa65>::generate();
+            public_key_text(&PubKey::Sign(sk.verifying_key())).len()
+        }
+
+        // encryption and decryption of the prepared data
+        pub fn encrypt_hybrid(&self) -> Vec<u8> {
+            self.seal(&[public_of(&self.hybrid)], None)
+        }
+
+        pub fn encrypt_pq(&self) -> Vec<u8> {
+            self.seal(&[public_of(&self.pq)], None)
+        }
+
+        pub fn encrypt_multi(&self) -> Vec<u8> {
+            self.seal(&self.many, None)
+        }
+
+        pub fn encrypt_signed(&self) -> Vec<u8> {
+            let SecKey::Sign(sk) = &self.sign else {
+                unreachable!()
+            };
+            self.seal(&[public_of(&self.hybrid)], Some(sk))
+        }
+
+        pub fn decrypt_hybrid(&self) -> usize {
+            self.open(&self.hybrid, &self.hybrid_ct, None)
+        }
+
+        pub fn decrypt_pq(&self) -> usize {
+            self.open(&self.pq, &self.pq_ct, None)
+        }
+
+        pub fn decrypt_signed(&self) -> usize {
+            self.open(&self.hybrid, &self.signed_ct, Some(&self.sign_pk))
+        }
+
+        /// Read the header of a several-recipient file with a key that is not
+        /// among them: every entry is read and tried, the slowest case.
+        pub fn scan_recipients(&self) -> usize {
+            let mut r = &self.multi_ct[..];
+            let res = read_header(Unlock::Key(&self.hybrid), &mut r);
+            res.is_err() as usize
+        }
+
+        // signatures
+        pub fn sign(&self) -> String {
+            let mut out = Vec::new();
+            sign(&self.sign, &mut &self.data[..], &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
+        pub fn verify(&self) -> bool {
+            verify(&self.sign_pk, &self.sig, &mut &self.data[..]).is_ok()
+        }
+
+        // passphrase handling
+        /// Unlock an encrypted key file's secret: one Argon2id run.
+        pub fn unlock_key(&self) -> usize {
+            let blob = unhex(self.wrapped[HYB_SEC_ENC_PREFIX.len()..].trim()).unwrap();
+            unwrap_secret(HYB_SEC_ENC_PREFIX, &blob, PASSPHRASE, SEED_LEN + X_LEN)
+                .unwrap()
+                .len()
+        }
+
+        /// Encrypt with a passphrase (one Argon2id run, then the data).
+        pub fn encrypt_passphrase(&self) -> usize {
+            let mut out = Vec::with_capacity(self.data.len() + 64);
+            encrypt_to(
+                Recip::Pass(PASSPHRASE),
+                Opts::default(),
+                &mut &self.data[..],
+                &mut out,
+            )
+            .unwrap();
+            out.len()
+        }
+
+        // armor
+        pub fn armor(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut aw = ArmorWriter::new(&mut out);
+            aw.write_all(&self.hybrid_ct).unwrap();
+            aw.finish().unwrap();
+            out
+        }
+
+        pub fn dearmor(&self) -> usize {
+            let mut out = Vec::new();
+            ArmorReader::new(&self.armored[..])
+                .read_to_end(&mut out)
+                .unwrap();
+            out.len()
+        }
+
+        // folders: tar, encrypt, decrypt, unpack
+        pub fn encrypt_folder(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            encrypt_dir(
+                Recip::Keys(&[public_of(&self.hybrid)]),
+                &self.dir,
+                None,
+                &mut out,
+            )
+            .unwrap();
+            out
+        }
+
+        pub fn folder_bytes(&self) -> usize {
+            200 * 4096
+        }
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 // ---------- fuzzing entry points ----------
 
 /// Functions that feed arbitrary bytes to the parsers and the decrypt path.

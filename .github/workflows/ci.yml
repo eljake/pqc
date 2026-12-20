@@ -24,6 +24,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Clippy (benchmarks)
+        run: cargo clippy --locked --all-targets --features bench -- -D warnings
+
+      - name: Benchmarks still run
+        run: cargo bench --locked --features bench -- --quick
+
   test:
     name: test (${{ matrix.os }})
     strategy:

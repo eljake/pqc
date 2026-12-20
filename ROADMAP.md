@@ -43,7 +43,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [x] Tamper and truncation tests
 - [x] CI with GitHub Actions
 - [ ] Property-based tests (`proptest`)
-- [ ] Benchmarks
+- [x] Benchmarks
 - [ ] `--quiet` and `--json` output for scripting
 - [ ] Shell completions and a man page
 
