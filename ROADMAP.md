@@ -57,5 +57,4 @@ Ideas for future versions of pqc. Not commitments, just a list.
 
 ## Format
 
-- [ ] Document a version byte in the ciphertext format so it can evolve
-  (do this first: detached signatures, sign-and-encrypt and armor may all change the format)
+- [x] Document a version byte in the ciphertext format so it can evolve

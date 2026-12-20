@@ -145,8 +145,8 @@ pqc encrypt -k alice.pub -k bob.pub -o notes.txt.enc notes.txt
 With several `-k` options each recipient decrypts with their own secret key, and
 hybrid and ML-KEM-only keys can be mixed. Every recipient adds about 1.2 KB to
 the file. Recipients are not hidden: anyone can count them and see their key type.
-A file for a single recipient uses the compact format that older versions read;
-a file for several recipients needs this version or newer.
+Files carry a format version byte. Files written by this version need this
+version or newer to decrypt; files from earlier versions are still readable.
 
 Ciphertext is binary. `pqc` refuses to write it to a terminal, so use `-o` or a
 redirect.
@@ -169,7 +169,7 @@ truncates the redirect target before `pqc` starts, so a failed decryption (for
 example a wrong passphrase) leaves an empty file, or wipes an existing one.
 
 A hybrid secret key decrypts hybrid files, and an ML-KEM-only key decrypts
-legacy `PQC1` files; mixing them is rejected.
+ML-KEM-only files; mixing them is rejected.
 
 ## Windows
 
@@ -204,29 +204,37 @@ prefix is bound as AAD. Keys created by earlier releases use the `-v1:` prefix
 ## Ciphertext format
 
 ```
-"PQC2" | ephemeral X25519 public key (32 B) | ML-KEM-768 ciphertext (1088 B) | chunk*
-"PQC1" | ML-KEM-768 ciphertext (1088 B) | chunk*                       (legacy)
-"PQC3" | recipient count (u16, big-endian) | entry* | chunk*           (several recipients)
+"PQC" | version (0x04) | mode | body
+
+mode 2 (hybrid):     ephemeral X25519 public key (32 B) | ML-KEM-768 ciphertext (1088 B) | chunk*
+mode 1 (ML-KEM):     ML-KEM-768 ciphertext (1088 B) | chunk*
+mode 3 (recipients): recipient count (u16, big-endian) | entry* | chunk*
 
 entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B), hybrid only]
         | ML-KEM-768 ciphertext (1088 B) | wrapped file key (32 B + 16 B tag)
 ```
 
-- PQC3: a random 32-byte file key encrypts the chunks. For each recipient the key
-  is derived exactly as for PQC1/PQC2 (a fresh encapsulation per recipient) and
+- The version byte is currently `4`. A reader rejects versions it does not
+  know, so the format can change without old programs misreading new files. The
+  header, including version and mode, is bound to every chunk as AAD.
+- Legacy: version 0.7 and earlier wrote a 4-byte ASCII magic instead, `PQC1`, `PQC2`
+  or `PQC3` (the same as modes 1, 2 and 3, with no version or mode byte). These
+  files are still read, but never written.
+- Mode 3: a random 32-byte file key encrypts the chunks. For each recipient the key
+  is derived exactly as for modes 1 and 2 (a fresh encapsulation per recipient) and
   used once to wrap the file key (ChaCha20-Poly1305, fixed nonce, AAD
   `"pqc-tool v3 file key"`). A recipient tries the entries that match their key type.
   The whole header, including every entry, is bound to each chunk as AAD, so
   changing, adding or removing a recipient entry is detected. Files with one
-  recipient use PQC1/PQC2.
+  recipient use mode 1 or 2.
 
 - Each chunk is the AEAD encryption of up to 64 KiB of plaintext (plus a 16-byte tag).
-- PQC2 key: `HKDF-SHA256(salt = "PQC2", ikm = ss_mlkem | ss_x25519 | ephemeral_pk | recipient_x25519_pk | mlkem_ct, info = "pqc-tool v2 x25519+mlkem768 chacha20poly1305 key")`.
+- Mode 2 key: `HKDF-SHA256(salt = "PQC2", ikm = ss_mlkem | ss_x25519 | ephemeral_pk | recipient_x25519_pk | mlkem_ct, info = "pqc-tool v2 x25519+mlkem768 chacha20poly1305 key")`.
   Low-order X25519 points (all-zero shared secret) are rejected.
-- PQC1 key: `HKDF-SHA256(salt = "PQC1", ikm = shared secret, info = "pqc-tool v1 chacha20poly1305 key")`.
+- Mode 1 key: `HKDF-SHA256(salt = "PQC1", ikm = shared secret, info = "pqc-tool v1 chacha20poly1305 key")`.
 - Nonce: 8-byte big-endian chunk counter, 3 zero bytes, then a 1-byte
   final-chunk flag.
-- The header (magic + KEM data) is bound to every chunk as AAD.
+- The whole header (magic, version, mode and KEM data) is bound to every chunk as AAD.
 - The last chunk is always shorter than a full chunk (possibly empty), so
   dropping trailing chunks is detected, even at a chunk boundary.
 

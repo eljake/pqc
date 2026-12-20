@@ -6,14 +6,18 @@
 //! ML-KEM are broken. The 256-bit key encrypts the data with ChaCha20-Poly1305
 //! in authenticated 64 KiB chunks (truncation/reordering is detected).
 //!
-//! File formats:
-//!   "PQC2" | ephemeral X25519 pk (32 B) | ML-KEM-768 ct (1088 B) | chunk*
-//!   "PQC1" | ML-KEM-768 ct (1088 B) | chunk*          (legacy, ML-KEM only)
-//!   "PQC3" | count (u16 BE) | entry* | chunk*         (several recipients)
+//! File format (current, version 4): "PQC" | version (1 B) | mode (1 B) | body
+//!   mode 2: ephemeral X25519 pk (32 B) | ML-KEM-768 ct (1088 B) | chunk*
+//!   mode 1: ML-KEM-768 ct (1088 B) | chunk*          (ML-KEM only key)
+//!   mode 3: count (u16 BE) | entry* | chunk*         (several recipients)
 //!     entry = kind (1 = ML-KEM, 2 = hybrid) | [ephemeral X25519 pk] |
 //!             ML-KEM-768 ct | file key wrapped for that recipient (48 B)
-//! A single recipient uses PQC1/PQC2; several use PQC3, where a random file
+//! A single recipient uses mode 1/2; several use mode 3, where a random file
 //! key encrypts the chunks and is wrapped separately to every recipient.
+//! The version byte lets the format evolve: a reader rejects any version it
+//! does not know. Earlier releases wrote a 4-byte ASCII magic instead
+//! ("PQC1" = mode 1, "PQC2" = mode 2, "PQC3" = mode 3); those files are still
+//! read but never written.
 //! Each chunk is AEAD(plaintext <= 64 KiB). Nonce = 8-byte big-endian chunk
 //! counter | 3 zero bytes | final-chunk flag. The header is bound as AAD.
 //! The last chunk is always shorter than a full chunk (possibly empty).
@@ -43,9 +47,14 @@ use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768, Seed};
 use sha2::{Digest, Sha256, Sha512};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret as XSecret};
 
-const MAGIC: &[u8; 4] = b"PQC1"; // legacy ML-KEM only
-const MAGIC2: &[u8; 4] = b"PQC2"; // X25519 + ML-KEM hybrid
-const MAGIC3: &[u8; 4] = b"PQC3"; // several recipients
+const MAGIC: &[u8; 4] = b"PQC1"; // legacy: ML-KEM only
+const MAGIC2: &[u8; 4] = b"PQC2"; // legacy: X25519 + ML-KEM hybrid
+const MAGIC3: &[u8; 4] = b"PQC3"; // legacy: several recipients
+const MAGIC_PREFIX: &[u8; 3] = b"PQC";
+const FORMAT_VERSION: u8 = 4; // 1-3 were the ASCII digits of the legacy magics
+const MODE_PQ: u8 = 1;
+const MODE_HYBRID: u8 = 2;
+const MODE_MULTI: u8 = 3;
 const KIND_PQ: u8 = 1;
 const KIND_HYBRID: u8 = 2;
 const MAX_RECIPIENTS: usize = 1000;
@@ -498,9 +507,8 @@ fn kem_part_len(kind: u8) -> Option<usize> {
     }
 }
 
-/// Encrypt to one or more recipients. A single recipient gets the compact
-/// PQC1/PQC2 format (readable by older versions); several get PQC3, where a
-/// random file key is wrapped separately for each recipient.
+/// Encrypt to one or more recipients. A single recipient gets mode 1/2; several
+/// get mode 3, where a random file key is wrapped separately for each recipient.
 fn encrypt(pks: &[PubKey], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     if pks.is_empty() {
         return Err("no recipient given".into());
@@ -510,13 +518,13 @@ fn encrypt(pks: &[PubKey], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     }
     let (header, cipher) = if let [pk] = pks {
         let (kind, part, cipher) = encapsulate(pk)?;
-        let mut header = if kind == KIND_PQ { MAGIC } else { MAGIC2 }.to_vec();
+        let mut header = file_header(if kind == KIND_PQ { MODE_PQ } else { MODE_HYBRID });
         header.extend_from_slice(&part);
         (header, cipher)
     } else {
         let mut fk = Zeroizing::new([0u8; FILE_KEY_LEN]);
         getrandom::fill(&mut *fk).map_err(|e| e.to_string())?;
-        let mut header = MAGIC3.to_vec();
+        let mut header = file_header(MODE_MULTI);
         header.extend_from_slice(&(pks.len() as u16).to_be_bytes());
         for pk in pks {
             let (kind, part, wrap) = encapsulate(pk)?;
@@ -537,6 +545,14 @@ fn encrypt(pks: &[PubKey], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     };
     w.write_all(&header)?;
     encrypt_stream(&cipher, &header, r, w)
+}
+
+/// The fixed start of every file: magic, format version, mode.
+fn file_header(mode: u8) -> Vec<u8> {
+    let mut h = MAGIC_PREFIX.to_vec();
+    h.push(FORMAT_VERSION);
+    h.push(mode);
+    h
 }
 
 fn encrypt_stream(
@@ -577,7 +593,29 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
         return Err(BAD_HEADER.into());
     }
     let mut header = magic.to_vec();
-    let cipher = if &magic == MAGIC3 {
+    let mode = if &magic == MAGIC {
+        MODE_PQ
+    } else if &magic == MAGIC2 {
+        MODE_HYBRID
+    } else if &magic == MAGIC3 {
+        MODE_MULTI
+    } else if magic[..3] == *MAGIC_PREFIX && magic[3] == FORMAT_VERSION {
+        let mut mode = [0u8; 1];
+        if read_full(r, &mut mode)? != 1 {
+            return Err(BAD_HEADER.into());
+        }
+        header.push(mode[0]);
+        mode[0]
+    } else if magic[..3] == *MAGIC_PREFIX {
+        return Err(format!(
+            "unsupported file format version {}: it was probably made by a newer pqc",
+            magic[3].escape_ascii()
+        )
+        .into());
+    } else {
+        return Err(BAD_HEADER.into());
+    };
+    let cipher = if mode == MODE_MULTI {
         let mut count = [0u8; 2];
         if read_full(r, &mut count)? != count.len() {
             return Err(BAD_HEADER.into());
@@ -624,12 +662,8 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
             }
         }
         found.ok_or("this secret key is not one of the recipients of this file")?
-    } else if &magic == MAGIC || &magic == MAGIC2 {
-        let kind = if &magic == MAGIC {
-            KIND_PQ
-        } else {
-            KIND_HYBRID
-        };
+    } else if mode == MODE_PQ || mode == MODE_HYBRID {
+        let kind = if mode == MODE_PQ { KIND_PQ } else { KIND_HYBRID };
         match (sk, kind) {
             (SecKey::Pq(_), KIND_HYBRID) => {
                 return Err(
@@ -644,11 +678,12 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
             _ => {}
         }
         let part_len = kem_part_len(kind).expect("known kind");
-        header.resize(4 + part_len, 0);
-        if read_full(r, &mut header[4..])? != part_len {
+        let start = header.len();
+        header.resize(start + part_len, 0);
+        if read_full(r, &mut header[start..])? != part_len {
             return Err(BAD_HEADER.into());
         }
-        decapsulate(sk, kind, &header[4..])?
+        decapsulate(sk, kind, &header[start..])?
     } else {
         return Err(BAD_HEADER.into());
     };
@@ -1236,8 +1271,8 @@ mod tests {
     #[test]
     fn detects_tamper_truncation_wrong_key() {
         for (pair, other, hdr) in [
-            (pq_pair(), pq_pair(), 4 + KEM_CT_LEN),
-            (hybrid_pair(), hybrid_pair(), 4 + X_LEN + KEM_CT_LEN),
+            (pq_pair(), pq_pair(), 5 + KEM_CT_LEN),
+            (hybrid_pair(), hybrid_pair(), 5 + X_LEN + KEM_CT_LEN),
         ] {
             let ((sk, pk), (sk2, _)) = (pair, other);
             let data = vec![7u8; 2 * CHUNK + 5];
@@ -1246,7 +1281,7 @@ mod tests {
             assert!(dec(&sk2, &ct).is_err());
 
             // flip a bit in every region: magic, header (x25519 / kem), body, tag
-            for pos in [0, 5, hdr - 1, hdr + 10, ct.len() - 1] {
+            for pos in [0, 3, 4, 6, hdr - 1, hdr + 10, ct.len() - 1] {
                 let mut t = ct.clone();
                 t[pos] ^= 1;
                 assert!(dec(&sk, &t).is_err(), "tamper at {pos} undetected");
@@ -1463,11 +1498,46 @@ mod tests {
     }
 
     #[test]
-    fn single_recipient_keeps_compact_format() {
+    fn files_start_with_magic_version_and_mode() {
         let (_, pk) = pq_pair();
-        assert_eq!(&enc(&pk, b"x")[..4], MAGIC);
+        assert_eq!(&enc(&pk, b"x")[..5], b"PQC\x04\x01");
         let (_, pk) = hybrid_pair();
-        assert_eq!(&enc(&pk, b"x")[..4], MAGIC2);
+        assert_eq!(&enc(&pk, b"x")[..5], b"PQC\x04\x02");
+        let ct = enc_many(&[pk, pq_pair().1], b"x");
+        assert_eq!(&ct[..5], b"PQC\x04\x03");
+    }
+
+    #[test]
+    fn unknown_versions_and_modes_are_rejected() {
+        let (sk, pk) = hybrid_pair();
+        let ct = enc(&pk, b"hello");
+        let mut t = ct.clone();
+        t[3] = 5;
+        let err = dec(&sk, &t).unwrap_err().to_string();
+        assert!(err.contains("unsupported file format version"), "{err}");
+        for mode in [0u8, 4, 255] {
+            let mut t = ct.clone();
+            t[4] = mode;
+            assert!(dec(&sk, &t).is_err());
+        }
+        assert!(dec(&sk, &ct[..4]).is_err());
+        assert!(dec(&sk, b"PQC").is_err());
+        assert!(dec(&sk, b"nope, not pqc").is_err());
+    }
+
+    #[test]
+    fn legacy_files_still_decrypt() {
+        // Rebuild the pre-version-byte layout: 4-byte ASCII magic, same body.
+        for (sk, pk) in [pq_pair(), hybrid_pair()] {
+            let magic = if matches!(pk, PubKey::Pq(_)) { MAGIC } else { MAGIC2 };
+            let (_, part, cipher) = encapsulate(&pk).unwrap();
+            let mut ct = magic.to_vec();
+            ct.extend_from_slice(&part);
+            let header = ct.clone();
+            let data = vec![9u8; CHUNK + 7];
+            encrypt_stream(&cipher, &header, &mut &data[..], &mut ct).unwrap();
+            assert_eq!(dec(&sk, &ct).unwrap(), data);
+        }
     }
 
     #[test]
@@ -1484,7 +1554,7 @@ mod tests {
         for n in [0, 1, CHUNK, 2 * CHUNK + 9] {
             let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
             let ct = enc_many(&pks, &data);
-            assert_eq!(&ct[..4], MAGIC3);
+            assert_eq!(&ct[..5], b"PQC\x04\x03");
             for (sk, _) in &pairs {
                 assert_eq!(dec(sk, &ct).unwrap(), data);
             }
@@ -1507,21 +1577,22 @@ mod tests {
         let (sk1, pk1) = hybrid_pair();
         let (sk2, pk2) = pq_pair();
         let ct = enc_many(&[pk1, pk2], &vec![5u8; CHUNK + 3]);
-        // header: magic, count, hybrid entry, pq entry
+        // header: magic + version + mode (5), count (2), hybrid entry, pq entry
         let entry1 = 1 + X_LEN + KEM_CT_LEN + WRAPPED_KEY_LEN;
         let entry2 = 1 + KEM_CT_LEN + WRAPPED_KEY_LEN;
-        let hdr = 6 + entry1 + entry2;
+        let hdr = 7 + entry1 + entry2;
         assert!(dec(&sk1, &ct).is_ok() && dec(&sk2, &ct).is_ok());
         // Any header byte (even recipient 2's entry, seen by recipient 1) and
         // any body byte must be authenticated for both recipients.
         for pos in [
             0,
+            3,
             4,
             5,
-            6,
-            6 + 10,
-            6 + entry1 - 1,
-            6 + entry1 + 1,
+            7,
+            7 + 10,
+            7 + entry1 - 1,
+            7 + entry1 + 1,
             hdr - 1,
             hdr + 10,
             ct.len() - 1,
@@ -1549,7 +1620,7 @@ mod tests {
         assert!(encrypt(&[], &mut &b"x"[..], &mut out).is_err());
         let mut ct = enc_many(&[pk, pq_pair().1], b"x");
         for count in [0u16, MAX_RECIPIENTS as u16 + 1, u16::MAX] {
-            ct[4..6].copy_from_slice(&count.to_be_bytes());
+            ct[5..7].copy_from_slice(&count.to_be_bytes());
             assert!(dec(&sk, &ct).is_err());
         }
     }
