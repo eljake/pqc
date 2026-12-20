@@ -392,6 +392,23 @@ What it does not cover:
 - Hibernation writes all memory to disk regardless; use full-disk encryption.
 - Windows has no equivalent yet.
 
+## Test vectors
+
+`cargo test` checks the implementation against known answers, not only against
+itself:
+
+- the official NIST ACVP vectors for **ML-KEM-768** (key generation,
+  encapsulation, decapsulation with implicit rejection, public key validation) and
+  **ML-DSA-65** (key generation, deterministic signing, signature verification
+  including altered signatures), in [`tests/kat/`](tests/kat/);
+- the RFC vectors for ChaCha20-Poly1305 (8439), HKDF-SHA256 (5869), X25519 (7748)
+  and Argon2id (9106), and the SHA-2 examples from FIPS 180-4;
+- **published format test vectors**: public test keys and one ciphertext of every
+  kind (one key, legacy ML-KEM-only, several recipients, passphrase, signed,
+  armored, folder) plus a detached signature, in [`tests/vectors/`](tests/vectors/).
+  Later versions of `pqc` must keep decrypting them, and another implementation
+  can use them to check that it reads the format correctly.
+
 ## Windows
 
 `pqc` builds and runs on Windows, and files and keys work on any platform.

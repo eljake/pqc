@@ -33,7 +33,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [x] Memory hygiene: `mlock` and disable core dumps while secrets are loaded (Unix; Windows not yet)
 - [ ] Windows: set proper ACLs on secret keys instead of only warning
 - [x] Fuzz the decrypt path and key parsers (`cargo-fuzz`)
-- [ ] Known-answer tests: official ML-KEM and ML-DSA vectors, plus a published format test vector
+- [x] Known-answer tests: official ML-KEM and ML-DSA vectors, plus a published format test vector
 - [ ] `cargo audit` and `cargo deny` in CI
 - [x] `SECURITY.md` and a threat-model document
 

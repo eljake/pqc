@@ -1,0 +1,3 @@
+# Test vectors must be byte-exact on every platform (no CRLF conversion).
+tests/vectors/** -text
+tests/kat/** -text

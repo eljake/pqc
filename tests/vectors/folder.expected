@@ -1,0 +1,6 @@
+d empty
+d sub
+d sub/deeper
+f a.txt b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060
+f sub/b.bin 40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880
+f sub/deeper/c.txt ae9a6306a205417afddd14316cc1d0d5e04a98f1be10865dce643925ee070ce2

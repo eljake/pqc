@@ -117,8 +117,10 @@ what the passphrase's own entropy allows.
   `argon2`, `hkdf` and `sha2` come from the RustCrypto project and `dalek-cryptography`.
   The ML-KEM and ML-DSA crates are recent and have not had long scrutiny. `pqc`
   does not add its own primitives and does not claim constant-time behaviour
-  beyond what those crates provide. There are not yet known-answer tests against
-  the official vectors (on the roadmap). The decrypt path, the armor reader, the
+  beyond what those crates provide. The ML-KEM-768 and ML-DSA-65 implementations are
+  checked against the official NIST test vectors in `cargo test`, which shows they
+  agree with the standard on those inputs, not that they are free of side
+  channels. The decrypt path, the armor reader, the
   key and signature parsers and the folder unpacker are fuzzed
   (see [`fuzz/README.md`](fuzz/README.md)), but only briefly so far, and fuzzing
   finds crashes and broken invariants, not weaknesses in the cryptography.

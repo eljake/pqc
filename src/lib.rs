@@ -3007,6 +3007,9 @@ pub mod fuzzing {
 }
 
 #[cfg(test)]
+mod kat;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
