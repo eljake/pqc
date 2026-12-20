@@ -117,6 +117,18 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// Optional facts recorded in a public key file.
+#[derive(clap::Args)]
+struct MetaArgs {
+    /// Note stored in the public key, such as a name or e-mail address
+    #[arg(long)]
+    comment: Option<String>,
+    /// When the key stops being valid: a date (2027-12-31) or a time from now
+    /// (90d, 12w, 6m, 2y). `encrypt` refuses expired keys
+    #[arg(long)]
+    expires: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Generate a keypair: <NAME>.pub and <NAME>.sec
@@ -132,6 +144,8 @@ enum Cmd {
         /// of an encryption key
         #[arg(long, conflicts_with = "pq_only")]
         sign: bool,
+        #[command(flatten)]
+        meta: MetaArgs,
     },
     /// Sign a file (or stdin) with a signing key; prints a detached signature
     Sign {
@@ -167,9 +181,20 @@ enum Cmd {
     Pubkey {
         /// Secret key (.sec)
         key: PathBuf,
+        #[command(flatten)]
+        meta: MetaArgs,
+        /// Record this creation date (YYYY-MM-DD); the secret key does not
+        /// know it, so it is only written when you give it
+        #[arg(long)]
+        created: Option<String>,
         /// Output file (default: stdout)
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Show a public key's type, fingerprint, dates and comment
+    Info {
+        /// Public key (.pub)
+        key: PathBuf,
     },
     /// Print the fingerprint of a public key, to verify it out of band
     Fingerprint {
@@ -193,6 +218,9 @@ enum Cmd {
         /// Encrypt this text instead of a file/stdin
         #[arg(short, long, conflicts_with = "input")]
         text: Option<String>,
+        /// Encrypt even to a public key whose expiry date has passed
+        #[arg(long)]
+        allow_expired: bool,
         /// After a successful encryption, overwrite and delete the input file
         /// or folder. Needs an input and -o FILE. Unreliable on SSDs, journaling
         /// and copy-on-write file systems; see the README
@@ -245,7 +273,11 @@ fn run() -> Result<()> {
             no_passphrase,
             pq_only,
             sign,
-        } => keygen(&name, no_passphrase, pq_only, sign),
+            meta,
+        } => {
+            let meta = build_meta(&meta, Some(today()))?;
+            keygen(&name, no_passphrase, pq_only, sign, &meta)
+        }
         Cmd::Sign { key, input, output } => {
             let sk = read_secret(&key)?;
             let mut r = open_in(input.as_deref())?;
@@ -258,7 +290,7 @@ fn run() -> Result<()> {
             signature,
             input,
         } => {
-            let pk = read_public(&key)?;
+            let pk = read_checked(&key, true)?;
             let sig = read_key_file(&signature)?;
             let mut r = open_in(input.as_deref())?;
             verify(&pk, &sig, &mut r)?;
@@ -273,6 +305,7 @@ fn run() -> Result<()> {
             text,
             shred,
             sign_with,
+            allow_expired,
             armor,
         } => {
             let signer = match &sign_with {
@@ -298,7 +331,7 @@ fn run() -> Result<()> {
             }
             let pks = key
                 .iter()
-                .map(|k| read_public(k))
+                .map(|k| read_checked(k, allow_expired))
                 .collect::<Result<Vec<_>>>()?;
             let pass = if use_pass {
                 Some(passphrase(true)?)
@@ -363,11 +396,23 @@ fn run() -> Result<()> {
                 (!no_passphrase).then_some(&ask_new as &dyn Fn() -> Result<Zeroizing<String>>),
             )
         }
-        Cmd::Pubkey { key, output } => {
-            let text = public_key_text(&public_of(&read_secret(&key)?));
+        Cmd::Pubkey {
+            key,
+            meta,
+            created,
+            output,
+        } => {
+            let created = created.as_deref().map(parse_date).transpose()?;
+            let meta = build_meta(&meta, created)?;
+            let text = public_key_file(&public_of(&read_secret(&key)?), &meta);
             let mut w = open_out(output.as_deref(), false, false)?;
             w.write_all(text.as_bytes())?;
             w.finish()
+        }
+        Cmd::Info { key } => {
+            let (pk, meta) = read_public_full(&key)?;
+            print_info(&pk, &meta);
+            Ok(())
         }
         Cmd::Fingerprint { key } => {
             println!("{}", fingerprint(&read_public(&key)?));
@@ -386,7 +431,10 @@ fn run() -> Result<()> {
                         .into(),
                 );
             }
-            let expect = verify_with.as_deref().map(read_public).transpose()?;
+            let expect = verify_with
+                .as_deref()
+                .map(|p| read_checked(p, true))
+                .transpose()?;
             let sk = key.as_deref().map(read_secret).transpose()?;
             let ask = || passphrase(false);
             let unlock = match &sk {
@@ -1747,6 +1795,207 @@ fn extract_archive(
     Ok(signer)
 }
 
+// ---------- key metadata ----------
+
+const EXPIRY_WARN_DAYS: i64 = 30;
+const MAX_COMMENT_CHARS: usize = 200;
+
+/// Facts stored after the key line in a public key file. They are advice from
+/// whoever made the file, not part of the key: the fingerprint ignores them
+/// and anyone who can change the file can change them.
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Meta {
+    created: Option<i64>, // days since 1970-01-01 (UTC)
+    expires: Option<i64>, // the last day the key may be used
+    comment: Option<String>,
+}
+
+/// Days since 1970-01-01 for a civil date (proleptic Gregorian).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn today() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (secs / 86400) as i64
+}
+
+fn fmt_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Strictly `YYYY-MM-DD`, and a date that exists.
+fn parse_date(s: &str) -> Result<i64> {
+    let bad = || format!("invalid date {s:?}: use YYYY-MM-DD");
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return Err(bad().into());
+    }
+    let num = |r: std::ops::Range<usize>| -> Result<i64> {
+        let t = &s[r];
+        if !t.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad().into());
+        }
+        Ok(t.parse().expect("digits"))
+    };
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let days = days_from_civil(y, m, d);
+    if y < 1970 || civil_from_days(days) != (y, m, d) {
+        return Err(bad().into());
+    }
+    Ok(days)
+}
+
+fn add_months(days: i64, n: i64) -> i64 {
+    let (y, m, d) = civil_from_days(days);
+    let total = y * 12 + (m - 1) + n;
+    let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+    let first_of_next = days_from_civil(ny + i64::from(nm == 12), nm % 12 + 1, 1);
+    let dim = first_of_next - days_from_civil(ny, nm, 1);
+    days_from_civil(ny, nm, d.min(dim))
+}
+
+/// A date, or a span from `today`: `90d`, `12w`, `6m`, `2y`.
+fn parse_expiry(s: &str, today: i64) -> Result<i64> {
+    let s = s.trim();
+    let days = if s.contains('-') {
+        parse_date(s)?
+    } else {
+        let bad = || format!("invalid expiry {s:?}: use a date (2027-12-31) or 90d, 12w, 6m, 2y");
+        let unit = s.chars().last().ok_or_else(bad)?;
+        let n: i64 = s[..s.len() - 1].parse().map_err(|_| bad())?;
+        if !(1..=10_000).contains(&n) {
+            return Err(bad().into());
+        }
+        match unit {
+            'd' => today + n,
+            'w' => today + 7 * n,
+            'm' => add_months(today, n),
+            'y' => add_months(today, 12 * n),
+            _ => return Err(bad().into()),
+        }
+    };
+    if days < today {
+        return Err(format!("expiry {} is in the past", fmt_date(days)).into());
+    }
+    if civil_from_days(days).0 > 9999 {
+        return Err("expiry is too far away".into());
+    }
+    Ok(days)
+}
+
+fn check_comment(c: &str) -> Result<String> {
+    let c = c.trim();
+    if c.is_empty() {
+        return Err("empty comment".into());
+    }
+    if c.chars().any(char::is_control) {
+        return Err("a comment must be one line without control characters".into());
+    }
+    if c.chars().count() > MAX_COMMENT_CHARS {
+        return Err(format!("comment too long (maximum {MAX_COMMENT_CHARS} characters)").into());
+    }
+    Ok(c.to_string())
+}
+
+fn build_meta(args: &MetaArgs, created: Option<i64>) -> Result<Meta> {
+    Ok(Meta {
+        created,
+        expires: args
+            .expires
+            .as_deref()
+            .map(|e| parse_expiry(e, today()))
+            .transpose()?,
+        comment: args.comment.as_deref().map(check_comment).transpose()?,
+    })
+}
+
+/// A public key file: the key line, then one `name: value` line per fact.
+fn public_key_file(pk: &PubKey, meta: &Meta) -> String {
+    let mut t = public_key_text(pk);
+    if let Some(d) = meta.created {
+        t.push_str(&format!("created: {}\n", fmt_date(d)));
+    }
+    if let Some(d) = meta.expires {
+        t.push_str(&format!("expires: {}\n", fmt_date(d)));
+    }
+    if let Some(c) = &meta.comment {
+        t.push_str(&format!("comment: {c}\n"));
+    }
+    t
+}
+
+/// Read the lines after the key line. Unknown names are ignored so that later
+/// versions can add more; known ones must be well formed, since the comment is
+/// shown on a terminal.
+fn parse_meta<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Meta> {
+    let mut m = Meta::default();
+    for line in lines {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| format!("unexpected line in key file: {line:?}"))?;
+        let value = value.trim();
+        let dup = |name: &str| format!("{name} given twice");
+        match name.trim() {
+            "created" if m.created.is_some() => return Err(dup("created").into()),
+            "created" => m.created = Some(parse_date(value)?),
+            "expires" if m.expires.is_some() => return Err(dup("expires").into()),
+            "expires" => m.expires = Some(parse_date(value)?),
+            "comment" if m.comment.is_some() => return Err(dup("comment").into()),
+            "comment" => m.comment = Some(check_comment(value)?),
+            _ => {}
+        }
+    }
+    Ok(m)
+}
+
+fn print_info(pk: &PubKey, meta: &Meta) {
+    let kind = match pk {
+        PubKey::Hybrid(..) => "encryption key (X25519 + ML-KEM-768 hybrid)",
+        PubKey::Pq(_) => "encryption key (ML-KEM-768 only, legacy)",
+        PubKey::Sign(_) => "signing key (ML-DSA-65)",
+    };
+    println!("type:        {kind}");
+    println!("fingerprint: {}", fingerprint(pk));
+    let now = today();
+    match meta.created {
+        Some(d) => println!("created:     {}", fmt_date(d)),
+        None => println!("created:     (not recorded)"),
+    }
+    match meta.expires {
+        Some(d) if d < now => println!(
+            "expires:     {} (EXPIRED {} days ago)",
+            fmt_date(d),
+            now - d
+        ),
+        Some(d) => println!("expires:     {} (in {} days)", fmt_date(d), d - now),
+        None => println!("expires:     never"),
+    }
+    if let Some(c) = &meta.comment {
+        println!("comment:     {c}");
+    }
+}
+
 // ---------- keys ----------
 
 fn hex(b: &[u8]) -> String {
@@ -1936,7 +2185,7 @@ fn verify(pk: &PubKey, sig: &str, r: &mut dyn Read) -> Result<()> {
     }
 }
 
-fn keygen(name: &Path, no_passphrase: bool, pq_only: bool, sign: bool) -> Result<()> {
+fn keygen(name: &Path, no_passphrase: bool, pq_only: bool, sign: bool, meta: &Meta) -> Result<()> {
     // Ask for the passphrase before creating anything.
     let pass = if no_passphrase {
         None
@@ -1959,7 +2208,10 @@ fn keygen(name: &Path, no_passphrase: bool, pq_only: bool, sign: bool) -> Result
             Some(p) => wrap_secret(SIGN_SEC_ENC_PREFIX, seed.as_slice(), p)?,
             None => format!("{SIGN_SEC_PREFIX}{}\n", hex(seed.as_slice())),
         };
-        (public_key_text(&PubKey::Sign(sk.verifying_key())), sec)
+        (
+            public_key_file(&PubKey::Sign(sk.verifying_key()), meta),
+            sec,
+        )
     } else if pq_only {
         let (dk, ek) = MlKem768::generate_keypair();
         let seed = dk.to_seed().ok_or("could not export key seed")?;
@@ -1967,7 +2219,7 @@ fn keygen(name: &Path, no_passphrase: bool, pq_only: bool, sign: bool) -> Result
             Some(p) => wrap_secret(SEC_ENC_PREFIX, seed.as_slice(), p)?,
             None => format!("{SEC_PREFIX}{}\n", hex(seed.as_slice())),
         };
-        (public_key_text(&PubKey::Pq(ek)), sec)
+        (public_key_file(&PubKey::Pq(ek), meta), sec)
     } else {
         let (dk, ek) = MlKem768::generate_keypair();
         let seed = dk.to_seed().ok_or("could not export key seed")?;
@@ -1980,7 +2232,7 @@ fn keygen(name: &Path, no_passphrase: bool, pq_only: bool, sign: bool) -> Result
             Some(p) => wrap_secret(HYB_SEC_ENC_PREFIX, &secret, p)?,
             None => format!("{HYB_SEC_PREFIX}{}\n", hex(&secret)),
         };
-        (public_key_text(&PubKey::Hybrid(ek, xpk)), sec)
+        (public_key_file(&PubKey::Hybrid(ek, xpk), meta), sec)
     };
     let sec_text = Zeroizing::new(sec_text);
 
@@ -2045,8 +2297,42 @@ fn parse_seed(bytes: &[u8]) -> Result<DecapsulationKey<MlKem768>> {
 }
 
 fn read_public(path: &Path) -> Result<PubKey> {
-    let s = read_key_file(path)?;
-    let s = s.trim();
+    Ok(read_public_full(path)?.0)
+}
+
+/// Read a public key together with the metadata lines that follow it.
+fn read_public_full(path: &Path) -> Result<(PubKey, Meta)> {
+    let text = read_key_file(path)?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let key_line = lines.next().unwrap_or("");
+    let meta = parse_meta(lines).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((parse_public(key_line, path)?, meta))
+}
+
+/// Read a public key to use it. An expired key is refused (`allow_expired`
+/// false) or only reported; one that is about to expire is always reported.
+fn read_checked(path: &Path, allow_expired: bool) -> Result<PubKey> {
+    let (pk, meta) = read_public_full(path)?;
+    if let Some(exp) = meta.expires {
+        let left = exp - today();
+        if left < 0 {
+            let msg = format!("{}: this key expired on {}", path.display(), fmt_date(exp));
+            if !allow_expired {
+                return Err(format!("{msg}; ask for a new one, or pass --allow-expired").into());
+            }
+            eprintln!("warning: {msg}");
+        } else if left <= EXPIRY_WARN_DAYS {
+            eprintln!(
+                "note: {} expires on {} (in {left} days)",
+                path.display(),
+                fmt_date(exp)
+            );
+        }
+    }
+    Ok(pk)
+}
+
+fn parse_public(s: &str, path: &Path) -> Result<PubKey> {
     if let Some(body) = s.strip_prefix(HYB_PUB_PREFIX) {
         let bytes = unhex(body)?;
         if bytes.len() < X_LEN {
@@ -2557,7 +2843,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         for pq_only in [false, true] {
             let name = dir.join(if pq_only { "pq" } else { "hybrid" });
-            keygen(&name, true, pq_only, false).unwrap();
+            keygen(&name, true, pq_only, false, &Meta::default()).unwrap();
             let (pub_path, sec_path) = (
                 dir.join(format!("{}.pub", name.display())),
                 dir.join(format!("{}.sec", name.display())),
@@ -2575,7 +2861,7 @@ mod tests {
             );
 
             // keygen must never overwrite an existing key
-            assert!(keygen(&name, true, pq_only, false).is_err());
+            assert!(keygen(&name, true, pq_only, false, &Meta::default()).is_err());
             // a public key file is not a secret key file, and vice versa
             assert!(read_secret(&pub_path).is_err());
             assert!(read_public(&sec_path).is_err());
@@ -2910,7 +3196,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pqc-signkeys-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let name = dir.join("s");
-        keygen(&name, true, false, true).unwrap();
+        keygen(&name, true, false, true, &Meta::default()).unwrap();
         let (pub_path, sec_path) = (dir.join("s.pub"), dir.join("s.sec"));
         let pk = read_public(&pub_path).unwrap();
         let sk = read_secret(&sec_path).unwrap();
@@ -2923,7 +3209,7 @@ mod tests {
         );
         assert!(fingerprint(&pk).len() == 8 * 8 + 7);
         // never overwrites
-        assert!(keygen(&name, true, false, true).is_err());
+        assert!(keygen(&name, true, false, true, &Meta::default()).is_err());
         // a signing key file is not an encryption key
         let mut out = Vec::new();
         assert!(encrypt(&[pk], &mut &b"x"[..], &mut out).is_err());
@@ -3534,6 +3820,162 @@ mod tests {
         assert!(extract_archive(&cipher, &header, &mut r, &dest2, Some(&other)).is_err());
         assert!(!dest2.exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2); // src and out only
+    }
+
+    #[test]
+    fn dates_convert_both_ways() {
+        for (d, days) in [
+            ("1970-01-01", 0),
+            ("2000-02-29", 11016),
+            ("2024-02-29", 19782),
+            ("2026-12-20", 20807),
+            ("2100-03-01", 47541),
+        ] {
+            assert_eq!(parse_date(d).unwrap(), days, "{d}");
+            assert_eq!(fmt_date(days), d);
+        }
+        for bad in [
+            "2026-02-30",
+            "2026-13-01",
+            "2026-00-10",
+            "2023-02-29",
+            "2026-1-1",
+            "20261220",
+            "2026-12-20 ",
+            "-026-12-20",
+            "1969-12-31",
+            "+026-12-20",
+            "",
+        ] {
+            assert!(parse_date(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn expiry_spans_and_dates() {
+        let t = parse_date("2026-01-31").unwrap();
+        assert_eq!(parse_expiry("90d", t).unwrap(), t + 90);
+        assert_eq!(parse_expiry("2w", t).unwrap(), t + 14);
+        assert_eq!(fmt_date(parse_expiry("1m", t).unwrap()), "2026-02-28"); // clamped
+        assert_eq!(fmt_date(parse_expiry("13m", t).unwrap()), "2027-02-28");
+        assert_eq!(fmt_date(parse_expiry("2y", t).unwrap()), "2028-01-31");
+        let leap = parse_date("2024-02-29").unwrap();
+        assert_eq!(fmt_date(parse_expiry("1y", leap).unwrap()), "2025-02-28");
+        assert_eq!(
+            fmt_date(parse_expiry("1m", parse_date("2026-12-15").unwrap()).unwrap()),
+            "2027-01-15"
+        );
+        assert_eq!(
+            parse_expiry("2027-06-01", t).unwrap(),
+            parse_date("2027-06-01").unwrap()
+        );
+        assert_eq!(parse_expiry("2026-01-31", t).unwrap(), t); // today is allowed
+        for bad in [
+            "2025-12-31",
+            "0d",
+            "-3d",
+            "3x",
+            "d",
+            "",
+            "1.5y",
+            "99999y",
+            "9999-12-31x",
+        ] {
+            assert!(parse_expiry(bad, t).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn metadata_roundtrips_and_leaves_the_fingerprint_alone() {
+        let (_, pk) = hybrid_pair();
+        let meta = Meta {
+            created: Some(parse_date("2026-12-20").unwrap()),
+            expires: Some(parse_date("2027-12-20").unwrap()),
+            comment: Some("Alice <alice@example.com> — work key".into()),
+        };
+        let text = public_key_file(&pk, &meta);
+        assert!(text.starts_with(&public_key_text(&pk)));
+        let dir = scratch("meta");
+        let path = dir.join("a.pub");
+        fs::write(&path, &text).unwrap();
+        let (back, m) = read_public_full(&path).unwrap();
+        assert_eq!(m, meta);
+        assert_eq!(fingerprint(&back), fingerprint(&pk));
+        // a file with no metadata is still a key, with empty metadata
+        fs::write(&path, public_key_text(&pk)).unwrap();
+        assert_eq!(read_public_full(&path).unwrap().1, Meta::default());
+        // old readers' view: the first line alone is the whole key
+        assert_eq!(text.lines().next().unwrap(), public_key_text(&pk).trim());
+    }
+
+    #[test]
+    fn malformed_metadata_is_rejected_and_unknown_is_ignored() {
+        let (_, pk) = pq_pair();
+        let key = public_key_text(&pk);
+        let dir = scratch("meta-bad");
+        let path = dir.join("a.pub");
+        let read = |extra: &str| {
+            fs::write(&path, format!("{key}{extra}")).unwrap();
+            read_public_full(&path)
+        };
+        assert!(read("expires: 2027-02-30\n").is_err());
+        assert!(read("created: yesterday\n").is_err());
+        assert!(read("comment: a\u{1b}[31mred\n").is_err()); // terminal escapes
+        assert!(read("comment: \n").is_err());
+        assert!(read(&format!("comment: {}\n", "x".repeat(201))).is_err());
+        assert!(read("expires: 2027-01-01\nexpires: 2028-01-01\n").is_err());
+        assert!(read("garbage without colon\n").is_err());
+        assert!(read("future-field: whatever\n\n").is_ok());
+        assert_eq!(read("Comment: x\n").unwrap().1, Meta::default()); // names are exact
+    }
+
+    #[test]
+    fn expired_keys_are_refused_unless_allowed() {
+        let (_, pk) = hybrid_pair();
+        let dir = scratch("meta-exp");
+        let path = dir.join("a.pub");
+        let write = |days: i64| {
+            let meta = Meta {
+                expires: Some(today() + days),
+                ..Meta::default()
+            };
+            fs::write(&path, public_key_file(&pk, &meta)).unwrap();
+        };
+        write(-1);
+        let err = read_checked(&path, false).err().unwrap().to_string();
+        assert!(
+            err.contains("expired") && err.contains("--allow-expired"),
+            "{err}"
+        );
+        assert!(read_checked(&path, true).is_ok());
+        write(0); // valid through its last day
+        assert!(read_checked(&path, false).is_ok());
+        write(400);
+        assert!(read_checked(&path, false).is_ok());
+    }
+
+    #[test]
+    fn keygen_writes_metadata_and_pubkey_keeps_the_key_line() {
+        let dir = scratch("meta-keygen");
+        let name = dir.join("k");
+        let meta = Meta {
+            created: Some(today()),
+            expires: Some(today() + 365),
+            comment: Some("test key".into()),
+        };
+        keygen(&name, true, false, false, &meta).unwrap();
+        let (pk, m) = read_public_full(&dir.join("k.pub")).unwrap();
+        assert_eq!(m, meta);
+        let sk = read_secret(&dir.join("k.sec")).unwrap();
+        assert_eq!(fingerprint(&public_of(&sk)), fingerprint(&pk));
+        assert_eq!(
+            fs::read_to_string(dir.join("k.pub"))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+            public_key_text(&public_of(&sk)).trim()
+        );
     }
 
     #[test]

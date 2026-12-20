@@ -85,6 +85,43 @@ files of any size are streamed.
   says nothing about who that is: check the signer's fingerprint out of band
   first.
 
+### Key metadata: dates and a comment
+
+```sh
+pqc keygen --comment "Alice <alice@example.com>" --expires 2y alice
+pqc info alice.pub
+# type:        encryption key (X25519 + ML-KEM-768 hybrid)
+# fingerprint: b35e8e16-362c9e5d-1d42f209-eac13caa-fdfeeaff-f4fffb45-a7c9c144-c90c65d8
+# created:     2026-12-20
+# expires:     2028-12-20 (in 730 days)
+# comment:     Alice <alice@example.com>
+```
+
+A `.pub` file is the key line followed by optional `name: value` lines:
+
+```
+pqc-x25519-mlkem768-public:...
+created: 2026-12-20
+expires: 2028-12-20
+comment: Alice <alice@example.com>
+```
+
+- `created` is written by `keygen` (today, UTC).
+- `--expires` takes a date (`2028-12-31`) or a span from now: `90d`, `12w`,
+  `6m`, `2y`. The key is valid through that day.
+- `--comment` is one line of at most 200 characters, with no control characters.
+- `encrypt` refuses a key that has expired, and says so when a key expires within
+  30 days. `--allow-expired` encrypts anyway. `verify` and `decrypt --verify-with`
+  only warn, because a signature carries no date: it may well have been made
+  before the key expired.
+- Everything is optional. Files without these lines (made by earlier versions)
+  work as before, and unknown lines are ignored.
+
+The metadata is a label, not part of the key. The fingerprint covers only the key
+bytes, so adding or changing metadata never changes it. Nothing authenticates it
+either: whoever can edit a `.pub` file can edit its expiry, so treat it as the
+owner's advice, and verify the fingerprint as usual.
+
 ### Recover a public key
 
 ```sh
@@ -92,8 +129,11 @@ pqc pubkey alice.sec -o alice.pub    # or omit -o to print it
 ```
 
 If you lose a `.pub` file, `pubkey` re-creates it from the secret key (asking
-for the passphrase if the key is encrypted). The result is identical to the file
-`keygen` wrote, so the fingerprint is unchanged. `-o` replaces an existing file.
+for the passphrase if the key is encrypted). The key line is identical to the
+one `keygen` wrote, so the fingerprint is unchanged. `-o` replaces an existing file.
+The secret key does not store metadata, so give it again if you want it:
+`pubkey alice.sec --comment "Alice" --expires 2y --created 2026-12-20`. This is
+also how to extend an expiring key's date: write a new `.pub` and hand it out.
 
 ### Change a key's passphrase
 
@@ -151,6 +191,7 @@ pqc encrypt --passphrase -o notes.txt.enc notes.txt
 | `-p, --passphrase` | Encrypt with a passphrase instead of a public key (not combinable with `-k`) |
 | `-o, --output <FILE>` | Output file (default: stdout; `-` means stdout) |
 | `-t, --text <TEXT>` | Encrypt this text instead of a file or stdin |
+| `--allow-expired` | Encrypt even to a key whose `expires` date has passed |
 | `--sign-with <SEC>` | Also sign with a signing key (from `keygen --sign`); see [Sign and encrypt](#sign-and-encrypt) |
 | `-a, --armor` | Write the ciphertext as text (see [ASCII armor](#ascii-armor)) |
 | `--shred` | After a successful encryption, overwrite and delete the input (see [Shredding the input](#shredding-the-input)); needs an input and `-o FILE` |
@@ -327,7 +368,7 @@ ML-KEM-only files; mixing them is rejected.
 
 ## Key file format
 
-Keys are single-line text files (hex after the prefix):
+Keys are text files with the key on the first line (hex after the prefix):
 
 | File | Contents |
 | --- | --- |
@@ -339,6 +380,9 @@ Keys are single-line text files (hex after the prefix):
 | `*.pub` (signing) | `pqc-mldsa65-public:` + ML-DSA-65 verifying key (1952 B) |
 | `*.sec` (signing) | `pqc-mldsa65-secret:` (or `-secret-argon2id-v2:` when encrypted) + 32-byte seed |
 | signature | `pqc-mldsa65-signature:` + ML-DSA-65 signature (3309 B) |
+
+Public key files may be followed by `created:`, `expires:` and `comment:` lines
+(see [Key metadata](#key-metadata-dates-and-a-comment)).
 
 Passphrase encryption uses Argon2id (256 MiB, 3 passes, 1 lane); the key-file
 prefix is bound as AAD. Keys created by earlier releases use the `-v1:` prefix

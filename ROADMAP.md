@@ -10,7 +10,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
   - [x] Change a key's passphrase
   - [x] Print a key fingerprint
   - [x] Export the public key from a secret key
-  - [ ] Key metadata: creation date, expiry and comment in the public key
+  - [x] Key metadata: creation date, expiry and comment in the public key
   - [ ] Key rotation: `rotate` command linking an old key to a new one
   - [ ] Simple keyring directory, `pqc keys list`, lookup by fingerprint
 - [x] Stdin/stdout streaming: make piping work cleanly
