@@ -47,13 +47,25 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [ ] `--quiet` and `--json` output for scripting
 - [ ] Shell completions and a man page
 
+## Graphical interface
+
+Thanks to Alex for suggesting this.
+
+- [ ] Split a `pqc-core` library crate from the CLI (shared by the CLI and GUI)
+  - [ ] Pass passphrases in as parameters, not read from the terminal or `PQC_PASSPHRASE`
+- [ ] Desktop GUI as a separate binary (`egui`/`eframe` preferred)
+  - [ ] Encrypt, decrypt, sign and verify with file pickers
+  - [ ] Key generation, key list and passphrase change
+  - [ ] Show the fingerprint prominently when importing a key
+  - [ ] Run crypto on a background thread with progress for large files
+- [ ] Release builds for the GUI on Windows, macOS and Linux (Linux can't use the static musl build)
+
 ## Distribution
 
 - [x] Prebuilt binaries per platform
 - [ ] Publish to crates.io
 - [ ] Reproducible builds and signed release binaries
 - [ ] Homebrew tap, `cargo-binstall` metadata, AUR and Nix packages
-- [ ] Split a `pqc-core` library crate from the CLI
 
 ## Format
 
