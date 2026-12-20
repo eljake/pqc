@@ -1,8 +1,11 @@
 [package]
 name = "pqc"
-version = "0.8.6"
+version = "0.8.7"
 edition = "2024"
 license = "GPL-3.0-only"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [dependencies]
 argon2 = "0.6.0"

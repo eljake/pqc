@@ -118,8 +118,10 @@ what the passphrase's own entropy allows.
   The ML-KEM and ML-DSA crates are recent and have not had long scrutiny. `pqc`
   does not add its own primitives and does not claim constant-time behaviour
   beyond what those crates provide. There are not yet known-answer tests against
-  the official vectors, and the decrypt path has not been fuzzed (both are on the
-  roadmap).
+  the official vectors (on the roadmap). The decrypt path, the armor reader, the
+  key and signature parsers and the folder unpacker are fuzzed
+  (see [`fuzz/README.md`](fuzz/README.md)), but only briefly so far, and fuzzing
+  finds crashes and broken invariants, not weaknesses in the cryptography.
 - **Randomness** comes from the operating system through `getrandom`. If that is
   weak, everything is.
 

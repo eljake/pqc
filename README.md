@@ -24,6 +24,10 @@ cargo build --release
 
 Run the tests with `cargo test`.
 
+Everything `pqc` parses from untrusted bytes (ciphertexts, armor, key files,
+signatures, the archive inside a folder file) is fuzzed with `cargo-fuzz`; see
+[`fuzz/README.md`](fuzz/README.md). `cargo test` also runs a short version of it.
+
 Prebuilt binaries for Windows, Linux and macOS (Apple Silicon and Intel) are on the
 [Releases](https://github.com/eljake/pqc/releases) page. Check your download
 against `SHA256SUMS.txt`. macOS may block the unsigned binary the first time;

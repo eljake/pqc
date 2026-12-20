@@ -1,0 +1,6 @@
+target
+artifacts
+coverage
+# the fuzzer's own growing corpus; the committed starting inputs are in seeds/
+corpus
+Cargo.lock
