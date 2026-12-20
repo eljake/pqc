@@ -254,6 +254,7 @@ enum Cmd {
 }
 
 fn main() {
+    mem::harden();
     if let Err(e) = run() {
         // The reader closed the pipe (e.g. `pqc decrypt ... | head`): not worth reporting.
         let closed = e
@@ -738,10 +739,12 @@ enum Unlock<'a> {
 fn pass_cipher(pass: &str, salt: &[u8]) -> Result<ChaCha20Poly1305> {
     let params = Params::new(PASS_MEM_KIB, 3, 1, Some(32)).map_err(|e| e.to_string())?;
     let mut stretched = Zeroizing::new([0u8; 32]);
+    mem::lock(&*stretched);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(pass.as_bytes(), salt, &mut *stretched)
         .map_err(|e| e.to_string())?;
     let mut key = Zeroizing::new([0u8; 32]);
+    mem::lock(&*key);
     Hkdf::<Sha256>::new(Some(salt), &*stretched)
         .expand(PASS_INFO, &mut *key)
         .expect("32 bytes is a valid HKDF output length");
@@ -786,6 +789,7 @@ fn encrypt_to(rcpt: Recip, opts: Opts, r: &mut dyn Read, w: &mut dyn Write) -> R
         (header, cipher)
     } else {
         let mut fk = Zeroizing::new([0u8; FILE_KEY_LEN]);
+        mem::lock(&*fk);
         getrandom::fill(&mut *fk).map_err(|e| e.to_string())?;
         let mut header = file_header(flag | MODE_MULTI);
         header.extend_from_slice(&(pks.len() as u16).to_be_bytes());
@@ -1292,6 +1296,64 @@ fn report_signature(signer: Option<String>, checked: bool) {
              compare it with the sender's fingerprint, or use --verify-with"
         ),
         _ => {}
+    }
+}
+
+// ---------- memory hygiene ----------
+
+/// Keeping secrets out of core dumps and swap. Best effort, Unix only: on other
+/// systems these functions do nothing.
+mod mem {
+    /// Called first thing: forbid core dumps for this process (and so any file
+    /// holding passphrases or keys), and on Linux stop other processes of the
+    /// same user from reading our memory with `ptrace` or `/proc/PID/mem`.
+    pub fn harden() {
+        #[cfg(unix)]
+        // SAFETY: plain system calls with valid, fully initialised arguments.
+        unsafe {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0, // also lowers the hard limit, so it cannot be raised again
+            };
+            libc::setrlimit(libc::RLIMIT_CORE, &none);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
+
+    /// Ask the system never to write the pages holding `buf` to swap. Returns
+    /// whether it worked: it can fail when the memory-lock limit
+    /// (`ulimit -l`) is small, which is not an error. The pages stay locked
+    /// until the process ends, which is short; unlocking could release pages
+    /// that other buffers in the same page still need locked.
+    pub fn lock(buf: &[u8]) -> bool {
+        lock_range(buf.as_ptr(), buf.len())
+    }
+
+    /// Like `lock` for a string's whole allocation, which may be longer than
+    /// the text (a passphrase typed, then edited, leaves old bytes behind).
+    pub fn lock_string(s: &String) -> bool {
+        lock_range(s.as_ptr(), s.capacity())
+    }
+
+    #[cfg(unix)]
+    fn lock_range(ptr: *const u8, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        // SAFETY: sysconf and mlock only look at the address range; mlock does
+        // not read or write it, and a bad range just returns an error.
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+            let start = ptr as usize & !(page - 1);
+            let end = (ptr as usize + len).div_ceil(page) * page;
+            libc::mlock(start as *const libc::c_void, end - start) == 0
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn lock_range(_: *const u8, _: usize) -> bool {
+        false
     }
 }
 
@@ -2054,14 +2116,17 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
 fn read_passphrase(env: &str, ask: &str, repeat: Option<&str>) -> Result<Zeroizing<String>> {
     if let Ok(p) = std::env::var(env) {
         let p = Zeroizing::new(p);
+        mem::lock_string(&p);
         if repeat.is_some() {
             check_new_passphrase(&p)?;
         }
         return Ok(p);
     }
     let p = Zeroizing::new(prompt(ask, env)?);
+    mem::lock_string(&p);
     if let Some(again_msg) = repeat {
         let again = Zeroizing::new(prompt(again_msg, env)?);
+        mem::lock_string(&again);
         if *p != *again {
             return Err("passphrases do not match".into());
         }
@@ -2089,6 +2154,7 @@ fn wrapping_cipher(prefix: &str, pass: &str, salt: &[u8]) -> Result<ChaCha20Poly
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(pass.as_bytes(), salt, &mut *key)
         .map_err(|e| e.to_string())?;
+    mem::lock(&*key);
     Ok(ChaCha20Poly1305::new(&Key::from(*key)))
 }
 
@@ -2133,6 +2199,7 @@ fn unwrap_secret(
             },
         )
         .map_err(|_| "wrong passphrase, or secret key file is corrupted")?;
+    mem::lock(&pt);
     Ok(Zeroizing::new(pt))
 }
 
@@ -2379,6 +2446,7 @@ fn read_secret_bytes(
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<(SecKind, Zeroizing<Vec<u8>>)> {
     let file = read_key_file(path)?;
+    mem::lock_string(&file);
     let s = file.trim();
     // (kind, current encrypted prefix, older encrypted prefix, if any)
     let encrypted = [
@@ -2404,6 +2472,7 @@ fn read_secret_bytes(
     for kind in [SecKind::Hybrid, SecKind::Pq, SecKind::Sign] {
         if let Some(body) = s.strip_prefix(kind.plain_prefix()) {
             let bytes = Zeroizing::new(unhex(body)?);
+            mem::lock(&bytes);
             if bytes.len() != kind.secret_len() {
                 return Err("secret key has wrong length".into());
             }
@@ -3976,6 +4045,45 @@ mod tests {
                 .unwrap(),
             public_key_text(&public_of(&sk)).trim()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardening_disables_core_dumps_and_locks_memory() {
+        mem::harden();
+        let mut lim = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) }, 0);
+        assert_eq!((lim.rlim_cur, lim.rlim_max), (0, 0));
+        // raising it again must fail now that the hard limit is 0
+        let up = libc::rlimit {
+            rlim_cur: 1 << 20,
+            rlim_max: 1 << 20,
+        };
+        assert_ne!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &up) }, 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
+
+        // locking can legitimately be refused by a low `ulimit -l`; when it is
+        // allowed the kernel must show it, and an empty buffer is always fine
+        assert!(mem::lock(&[]));
+        let buf = vec![7u8; 3 * 4096];
+        let locked = mem::lock(&buf);
+        #[cfg(target_os = "linux")]
+        if locked {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let kb: u64 = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmLck:"))
+                .and_then(|v| v.trim().trim_end_matches(" kB").trim().parse().ok())
+                .unwrap();
+            assert!(kb >= 12, "VmLck {kb} kB");
+        }
+        let _ = locked;
+        let s = String::with_capacity(100);
+        let _ = mem::lock_string(&s); // never panics, whatever the limit
     }
 
     #[test]

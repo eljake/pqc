@@ -355,6 +355,36 @@ example a wrong passphrase) leaves an empty file, or wipes an existing one.
 A hybrid secret key decrypts hybrid files, and an ML-KEM-only key decrypts
 ML-KEM-only files; mixing them is rejected.
 
+## Memory hygiene
+
+On Linux, macOS and other Unix systems `pqc` protects secrets in memory, as far
+as an ordinary program can:
+
+- **No core dumps.** At startup it sets the core-file size limit to zero (hard
+  limit too, so it cannot be raised again), so a crash never writes a file
+  containing a passphrase or key. On Linux it also marks the process
+  non-dumpable, which stops other processes of the same user from attaching
+  with `ptrace` or reading `/proc/PID/mem`.
+- **No swap for the main secrets.** Passphrases, decrypted key bytes, the key
+  file text and the keys derived from passphrases are `mlock`ed, so the system
+  does not write those pages to swap. This is best effort: if the memory-lock
+  limit (`ulimit -l`) is too low, `pqc` carries on without locking. Locked pages
+  stay locked until the program exits.
+- All of these buffers are also wiped when they are no longer needed (`zeroize`).
+
+What it does not cover:
+
+- The 256 MiB Argon2id working memory is far above typical lock limits, so it can
+  be swapped. It holds values derived from the passphrase, not the passphrase.
+- Library internals: the expanded ML-KEM, ML-DSA and X25519 keys inside the
+  crypto crates are not under our control and are wiped by those crates, not locked.
+- `PQC_PASSPHRASE` sits in the process environment, where `/proc/PID/environ`
+  (same user) and `ps eww` on some systems can show it. Prefer the prompt.
+- The terminal or `rpassword` may hold a copy briefly, and the decrypted
+  plaintext itself is not locked.
+- Hibernation writes all memory to disk regardless; use full-disk encryption.
+- Windows has no equivalent yet.
+
 ## Windows
 
 `pqc` builds and runs on Windows, and files and keys work on any platform.
@@ -445,7 +475,7 @@ entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B)
 ## Dependencies
 
 `ml-kem`, `ml-dsa`, `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`,
-`zeroize`, `getrandom`, `rpassword`, `clap`.
+`zeroize`, `getrandom`, `rpassword`, `clap`, and `libc` on Unix.
 
 ## License
 

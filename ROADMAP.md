@@ -30,7 +30,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
   - [ ] `--kdf-cost` option for Argon2id parameters
   - [ ] Keyfile as a second factor
   - [ ] Read the passphrase from a file descriptor or stdin, not only `PQC_PASSPHRASE`
-- [ ] Memory hygiene: `mlock` and disable core dumps while secrets are loaded
+- [x] Memory hygiene: `mlock` and disable core dumps while secrets are loaded (Unix; Windows not yet)
 - [ ] Windows: set proper ACLs on secret keys instead of only warning
 - [ ] Fuzz the decrypt path and key parsers (`cargo-fuzz`)
 - [ ] Known-answer tests: official ML-KEM and ML-DSA vectors, plus a published format test vector
