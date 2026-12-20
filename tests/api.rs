@@ -90,10 +90,13 @@ fn keys_files_and_notices_without_a_terminal() {
         &mut notices,
     )
     .unwrap();
-    assert_eq!(
-        notices,
-        [Notice::Warning("secret key is stored UNENCRYPTED".into())]
+    // (Windows adds a second warning: the key file cannot be limited to its owner)
+    assert!(
+        notices.contains(&Notice::Warning("secret key is stored UNENCRYPTED".into())),
+        "{notices:?}"
     );
+    #[cfg(unix)]
+    assert_eq!(notices.len(), 1);
     assert!(!r.encrypted);
     assert_eq!(r.public_key, d.join("alice.pub"));
 
