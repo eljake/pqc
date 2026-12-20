@@ -59,6 +59,9 @@ const FORMAT_VERSION: u8 = 4; // 1-3 were the ASCII digits of the legacy magics
 const MODE_PQ: u8 = 1;
 const MODE_HYBRID: u8 = 2;
 const MODE_MULTI: u8 = 3;
+const MODE_PASS: u8 = 4; // passphrase only, no keypair
+const PASS_INFO: &[u8] = b"pqc-tool v4 passphrase file key";
+const PASS_MEM_KIB: u32 = 256 * 1024;
 const FLAG_ARCHIVE: u8 = 0x80; // mode bit: the plaintext is a tar archive of a folder
 const KIND_PQ: u8 = 1;
 const KIND_HYBRID: u8 = 2;
@@ -166,8 +169,12 @@ enum Cmd {
     /// Encrypt a file, a folder (or stdin) to a public key
     Encrypt {
         /// Recipient public key (.pub); repeat for several recipients
-        #[arg(short, long, required = true)]
+        #[arg(short, long, required_unless_present = "passphrase")]
         key: Vec<PathBuf>,
+        /// Encrypt with a passphrase instead of a public key (symmetric; no
+        /// keypair needed). Decrypt with `decrypt` and no --key
+        #[arg(short, long, conflicts_with = "key")]
+        passphrase: bool,
         /// Input file or folder (default: stdin)
         input: Option<PathBuf>,
         /// Output file (default: stdout)
@@ -177,11 +184,12 @@ enum Cmd {
         #[arg(short, long, conflicts_with = "input")]
         text: Option<String>,
     },
-    /// Decrypt a file or an encrypted folder (or stdin) with a secret key
+    /// Decrypt a file or an encrypted folder (or stdin) with a secret key,
+    /// or with a passphrase when no key is given
     Decrypt {
-        /// Your secret key (.sec)
+        /// Your secret key (.sec); omit for a passphrase-encrypted file
         #[arg(short, long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         /// Input file (default: stdin)
         input: Option<PathBuf>,
         /// Output file (default: stdout); for an encrypted folder, the new
@@ -233,6 +241,7 @@ fn run() -> Result<()> {
         }
         Cmd::Encrypt {
             key,
+            passphrase: use_pass,
             input,
             output,
             text,
@@ -241,12 +250,21 @@ fn run() -> Result<()> {
                 .iter()
                 .map(|k| read_public(k))
                 .collect::<Result<Vec<_>>>()?;
+            let pass = if use_pass {
+                Some(passphrase(true)?)
+            } else {
+                None
+            };
+            let rcpt = match &pass {
+                Some(p) => Recip::Pass(p),
+                None => Recip::Keys(&pks),
+            };
             if text.is_none()
                 && let Some(dir) = input.as_deref().filter(|p| p.is_dir())
             {
                 check_output_outside(dir, output.as_deref())?;
                 let mut w = open_out(output.as_deref(), true, false)?;
-                encrypt_dir(&pks, dir, &mut w)?;
+                encrypt_dir(rcpt, dir, &mut w)?;
                 return w.finish();
             }
             let mut r: Box<dyn Read> = match (text, input) {
@@ -254,7 +272,7 @@ fn run() -> Result<()> {
                 (None, i) => open_in(i.as_deref())?,
             };
             let mut w = open_out(output.as_deref(), true, false)?;
-            encrypt(&pks, &mut r, &mut w)?;
+            encrypt_to(rcpt, false, &mut r, &mut w)?;
             w.finish()
         }
         Cmd::Passwd { key, no_passphrase } => {
@@ -282,9 +300,14 @@ fn run() -> Result<()> {
             Ok(())
         }
         Cmd::Decrypt { key, input, output } => {
-            let sk = read_secret(&key)?;
+            let sk = key.as_deref().map(read_secret).transpose()?;
+            let ask = || passphrase(false);
+            let unlock = match &sk {
+                Some(sk) => Unlock::Key(sk),
+                None => Unlock::Pass(&ask),
+            };
             let mut r = open_in(input.as_deref())?;
-            let (cipher, header, archive) = read_header(&sk, &mut r)?;
+            let (cipher, header, archive) = read_header(unlock, &mut r)?;
             if archive {
                 let dest = output.as_deref().filter(|p| *p != Path::new("-")).ok_or(
                     "this file holds an encrypted folder; use -o DIR to say where to unpack it",
@@ -531,13 +554,59 @@ fn kem_part_len(kind: u8) -> Option<usize> {
 
 /// Encrypt to one or more recipients. A single recipient gets mode 1/2; several
 /// get mode 3, where a random file key is wrapped separately for each recipient.
+#[cfg(test)]
 fn encrypt(pks: &[PubKey], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     encrypt_with(pks, false, r, w)
 }
 
 /// Like `encrypt`; `archive` marks the plaintext as a tar archive of a folder.
+#[cfg(test)]
 fn encrypt_with(pks: &[PubKey], archive: bool, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    encrypt_to(Recip::Keys(pks), archive, r, w)
+}
+
+/// Who a file is encrypted to.
+#[derive(Clone, Copy)]
+enum Recip<'a> {
+    Keys(&'a [PubKey]),
+    Pass(&'a str),
+}
+
+/// What opens a file: a secret key, or a way to ask for a passphrase (only
+/// called once the header turns out to be a passphrase file).
+enum Unlock<'a> {
+    Key(&'a SecKey),
+    Pass(&'a dyn Fn() -> Result<Zeroizing<String>>),
+}
+
+/// Stretch a passphrase into the file key of a mode-4 file.
+fn pass_cipher(pass: &str, salt: &[u8]) -> Result<ChaCha20Poly1305> {
+    let params = Params::new(PASS_MEM_KIB, 3, 1, Some(32)).map_err(|e| e.to_string())?;
+    let mut stretched = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(pass.as_bytes(), salt, &mut *stretched)
+        .map_err(|e| e.to_string())?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(salt), &*stretched)
+        .expand(PASS_INFO, &mut *key)
+        .expect("32 bytes is a valid HKDF output length");
+    Ok(cipher_from(&key))
+}
+
+fn encrypt_to(rcpt: Recip, archive: bool, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     let flag = if archive { FLAG_ARCHIVE } else { 0 };
+    let pks = match rcpt {
+        Recip::Keys(pks) => pks,
+        Recip::Pass(pass) => {
+            let mut salt = [0u8; SALT_LEN];
+            getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+            let mut header = file_header(flag | MODE_PASS);
+            header.extend_from_slice(&salt);
+            let cipher = pass_cipher(pass, &salt)?;
+            w.write_all(&header)?;
+            return encrypt_stream(&cipher, &header, r, w);
+        }
+    };
     if pks.is_empty() {
         return Err("no recipient given".into());
     }
@@ -620,7 +689,7 @@ fn encrypt_stream(
 /// Decrypt a single-file ciphertext.
 #[cfg(test)]
 fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
-    let (cipher, header, archive) = read_header(sk, r)?;
+    let (cipher, header, archive) = read_header(Unlock::Key(sk), r)?;
     if archive {
         return Err("this file holds an encrypted folder; unpack it with `decrypt -o DIR`".into());
     }
@@ -629,9 +698,9 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
 
 /// Read and open the header. Returns the payload cipher, the raw header (the
 /// AAD of every chunk) and whether the plaintext is a folder archive.
-fn read_header(sk: &SecKey, r: &mut dyn Read) -> Result<(ChaCha20Poly1305, Vec<u8>, bool)> {
+fn read_header(unlock: Unlock, r: &mut dyn Read) -> Result<(ChaCha20Poly1305, Vec<u8>, bool)> {
     const BAD_HEADER: &str = "not a pqc file (bad or truncated header)";
-    if matches!(sk, SecKey::Sign(_)) {
+    if let Unlock::Key(SecKey::Sign(_)) = unlock {
         return Err("this is a signing key; it cannot decrypt".into());
     }
     let mut magic = [0u8; 4];
@@ -663,7 +732,33 @@ fn read_header(sk: &SecKey, r: &mut dyn Read) -> Result<(ChaCha20Poly1305, Vec<u
     } else {
         return Err(BAD_HEADER.into());
     };
-    let cipher = if mode == MODE_MULTI {
+    let sk = match (&unlock, mode) {
+        (Unlock::Key(_), MODE_PASS) => {
+            return Err("this file is encrypted with a passphrase, not a key; \
+                        decrypt it without --key"
+                .into());
+        }
+        (Unlock::Key(sk), _) => Some(*sk),
+        (Unlock::Pass(_), MODE_PASS) => None,
+        (Unlock::Pass(_), _) => {
+            return Err(
+                "this file is encrypted to a public key; use --key with your secret key".into(),
+            );
+        }
+    };
+    let cipher = if mode == MODE_PASS {
+        let Unlock::Pass(ask) = unlock else {
+            unreachable!("checked above")
+        };
+        let start = header.len();
+        header.resize(start + SALT_LEN, 0);
+        if read_full(r, &mut header[start..])? != SALT_LEN {
+            return Err(BAD_HEADER.into());
+        }
+        let pass = ask()?;
+        pass_cipher(&pass, &header[start..])?
+    } else if mode == MODE_MULTI {
+        let sk = sk.expect("key mode");
         let mut count = [0u8; 2];
         if read_full(r, &mut count)? != count.len() {
             return Err(BAD_HEADER.into());
@@ -711,6 +806,7 @@ fn read_header(sk: &SecKey, r: &mut dyn Read) -> Result<(ChaCha20Poly1305, Vec<u
         }
         found.ok_or("this secret key is not one of the recipients of this file")?
     } else if mode == MODE_PQ || mode == MODE_HYBRID {
+        let sk = sk.expect("key mode");
         let kind = if mode == MODE_PQ {
             KIND_PQ
         } else {
@@ -901,7 +997,7 @@ fn tar_dir<W: Write>(dir: &Path, w: W) -> Result<()> {
 /// Encrypt a folder: it is archived on a second thread and the archive is
 /// encrypted as it is produced. If archiving fails, the ciphertext is left
 /// without a valid final chunk, so it cannot be mistaken for a complete one.
-fn encrypt_dir(pks: &[PubKey], dir: &Path, w: &mut dyn Write) -> Result<()> {
+fn encrypt_dir(rcpt: Recip, dir: &Path, w: &mut dyn Write) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(4);
     let done_tx = tx.clone();
     thread::scope(|s| {
@@ -920,7 +1016,7 @@ fn encrypt_dir(pks: &[PubKey], dir: &Path, w: &mut dyn Write) -> Result<()> {
             res
         });
         let mut reader = ChanReader::new(rx);
-        let enc = encrypt_with(pks, true, &mut reader, w);
+        let enc = encrypt_to(rcpt, true, &mut reader, w);
         drop(reader); // unblock the producer if encryption stopped early
         let archived = producer.join().map_err(|_| "archiving thread panicked")?;
         enc?;
@@ -1678,6 +1774,54 @@ mod tests {
         }
     }
 
+    fn pass_enc(pass: &str, data: &[u8]) -> Vec<u8> {
+        let mut ct = Vec::new();
+        encrypt_to(Recip::Pass(pass), false, &mut &data[..], &mut ct).unwrap();
+        ct
+    }
+
+    fn pass_dec(pass: &str, ct: &[u8]) -> Result<Vec<u8>> {
+        let ask = || Ok(Zeroizing::new(pass.to_string()));
+        let mut r = ct;
+        let (cipher, header, _) = read_header(Unlock::Pass(&ask), &mut r)?;
+        let mut out = Vec::new();
+        decrypt_stream(&cipher, &header, &mut r, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn passphrase_files_roundtrip_and_reject_wrong_passphrase() {
+        let data = vec![7u8; CHUNK * 2 + 5];
+        let ct = pass_enc("correct horse battery", &data);
+        assert_eq!(&ct[..5], b"PQC\x04\x04");
+        assert_eq!(pass_dec("correct horse battery", &ct).unwrap(), data);
+        assert!(pass_dec("wrong passphrase!!", &ct).is_err());
+        assert_eq!(
+            pass_dec(
+                "correct horse battery",
+                &pass_enc("correct horse battery", b"")
+            )
+            .unwrap(),
+            b""
+        );
+    }
+
+    #[test]
+    fn passphrase_files_detect_tampering_and_never_mix_with_keys() {
+        let ct = pass_enc("correct horse battery", b"secret data");
+        for i in [3, 4, 5, 20, ct.len() - 1] {
+            let mut t = ct.clone();
+            t[i] ^= 1;
+            assert!(pass_dec("correct horse battery", &t).is_err(), "byte {i}");
+        }
+        assert!(pass_dec("correct horse battery", &ct[..ct.len() - 1]).is_err());
+        assert!(pass_dec("correct horse battery", &ct[..10]).is_err());
+        // a key cannot open a passphrase file, nor a passphrase a key file
+        let (sk, pk) = hybrid_pair();
+        assert!(dec(&sk, &ct).is_err());
+        assert!(pass_dec("correct horse battery", &enc(&pk, b"x")).is_err());
+    }
+
     #[test]
     fn unhex_rejects_garbage() {
         assert!(unhex("+1").is_err());
@@ -2205,12 +2349,12 @@ mod tests {
 
     fn enc_dir(pks: &[PubKey], dir: &Path) -> Result<Vec<u8>> {
         let mut ct = Vec::new();
-        encrypt_dir(pks, dir, &mut ct).map(|_| ct)
+        encrypt_dir(Recip::Keys(pks), dir, &mut ct).map(|_| ct)
     }
 
     fn dec_dir(sk: &SecKey, ct: &[u8], dest: &Path) -> Result<()> {
         let mut r = ct;
-        let (cipher, header, archive) = read_header(sk, &mut r)?;
+        let (cipher, header, archive) = read_header(Unlock::Key(sk), &mut r)?;
         assert!(archive);
         extract_archive(&cipher, &header, &mut r, dest)
     }
@@ -2278,9 +2422,9 @@ mod tests {
         let mut t = plain.clone();
         t[4] |= FLAG_ARCHIVE;
         let mut r = &t[..];
-        assert!(read_header(&sk2, &mut r).is_ok()); // flag is read...
+        assert!(read_header(Unlock::Key(&sk2), &mut r).is_ok()); // flag is read...
         let dest = root.join("out");
-        let (cipher, header, _) = read_header(&sk2, &mut &t[..]).unwrap();
+        let (cipher, header, _) = read_header(Unlock::Key(&sk2), &mut &t[..]).unwrap();
         assert!(extract_archive(&cipher, &header, &mut &t[header.len()..], &dest).is_err()); // ...but AAD mismatch
         assert!(!dest.exists());
         fs::remove_dir_all(&root).unwrap();
@@ -2416,7 +2560,7 @@ mod tests {
         }
         let (sk, pk) = hybrid_pair();
         let mut ct = Vec::new();
-        assert!(encrypt_dir(&[pk], &root.join("src"), &mut ct).is_err());
+        assert!(encrypt_dir(Recip::Keys(&[pk]), &root.join("src"), &mut ct).is_err());
         // whatever was written must not decrypt (no valid final chunk)
         assert!(dec_dir_or_err(&sk, &ct, &root.join("out")));
         assert!(!root.join("out").exists());
@@ -2425,7 +2569,7 @@ mod tests {
 
     fn dec_dir_or_err(sk: &SecKey, ct: &[u8], dest: &Path) -> bool {
         let mut r = ct;
-        match read_header(sk, &mut r) {
+        match read_header(Unlock::Key(sk), &mut r) {
             Err(_) => true,
             Ok((cipher, header, _)) => extract_archive(&cipher, &header, &mut r, dest).is_err(),
         }

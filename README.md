@@ -134,11 +134,15 @@ pqc encrypt --key alice.pub -o photos.enc photos/        # a whole folder
 
 # several recipients: any one of them can decrypt
 pqc encrypt -k alice.pub -k bob.pub -o notes.txt.enc notes.txt
+
+# no keypair: encrypt with a passphrase only
+pqc encrypt --passphrase -o notes.txt.enc notes.txt
 ```
 
 | Option | Description |
 | --- | --- |
-| `-k, --key <PUB>` | Recipient public key (required; repeat for several recipients, up to 1000) |
+| `-k, --key <PUB>` | Recipient public key (required unless `-p`; repeat for several recipients, up to 1000) |
+| `-p, --passphrase` | Encrypt with a passphrase instead of a public key (not combinable with `-k`) |
 | `-o, --output <FILE>` | Output file (default: stdout; `-` means stdout) |
 | `-t, --text <TEXT>` | Encrypt this text instead of a file or stdin |
 | `[INPUT]` | Input file or folder (default: stdin; `-` means stdin) |
@@ -151,6 +155,27 @@ version or newer to decrypt; files from earlier versions are still readable.
 
 Ciphertext is binary. `pqc` refuses to write it to a terminal, so use `-o` or a
 redirect.
+
+### Passphrase-only mode
+
+`encrypt --passphrase` needs no keypair: the file is encrypted under a key
+stretched from a passphrase (Argon2id, 256 MiB, 3 passes, random salt). Decrypt
+it with plain `decrypt`, leaving out `--key`; `pqc` sees from the header that a
+passphrase is needed. It works for folders too.
+
+```sh
+pqc encrypt -p -o notes.txt.enc notes.txt
+pqc decrypt -o notes.txt notes.txt.enc
+```
+
+The passphrase is prompted for (twice when encrypting) or read from
+`PQC_PASSPHRASE`, and must be at least 12 characters when encrypting. The file
+is only as strong as that passphrase, so prefer a random 5-6 word one. Unlike
+a key file, anyone who can see the ciphertext can guess passphrases offline;
+Argon2id only slows that down. It is not post-quantum in the same way as the
+key modes: Argon2id and ChaCha20-Poly1305 with a 256-bit key are generally
+believed to stay safe against quantum attack, but there is no KEM here, only
+the passphrase's own entropy.
 
 ### Encrypt a folder
 
@@ -187,6 +212,7 @@ pqc decrypt -k alice.sec -o photos-restored photos.enc
 pqc decrypt --key alice.sec -o notes.txt notes.txt.enc
 pqc decrypt --key alice.sec msg.enc            # prints to stdout
 pqc decrypt --key alice.sec -o photos photos.enc   # an encrypted folder
+pqc decrypt -o notes.txt notes.txt.enc           # passphrase-encrypted: no --key
 ```
 
 Decryption fails if the key is wrong or if the data was corrupted, truncated,
@@ -239,6 +265,7 @@ prefix is bound as AAD. Keys created by earlier releases use the `-v1:` prefix
 
 mode 2 (hybrid):     ephemeral X25519 public key (32 B) | ML-KEM-768 ciphertext (1088 B) | chunk*
 mode 1 (ML-KEM):     ML-KEM-768 ciphertext (1088 B) | chunk*
+mode 4 (passphrase): salt (16 B) | chunk*
 mode 3 (recipients): recipient count (u16, big-endian) | entry* | chunk*
 
 mode | 0x80: the plaintext is a tar archive of a folder, not a single file
@@ -260,6 +287,11 @@ entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B)
   The whole header, including every entry, is bound to each chunk as AAD, so
   changing, adding or removing a recipient entry is detected. Files with one
   recipient use mode 1 or 2.
+
+- Mode 4: no recipients. The key is
+  `HKDF-SHA256(salt = file salt, ikm = Argon2id(passphrase, salt; 256 MiB, 3 passes, 1 lane), info = "pqc-tool v4 passphrase file key")`.
+  A wrong passphrase shows up as a failed authentication of the first chunk.
+  Older versions reject mode 4 files as unreadable.
 
 - Each chunk is the AEAD encryption of up to 64 KiB of plaintext (plus a 16-byte tag).
 - Mode 2 key: `HKDF-SHA256(salt = "PQC2", ikm = ss_mlkem | ss_x25519 | ephemeral_pk | recipient_x25519_pk | mlkem_ct, info = "pqc-tool v2 x25519+mlkem768 chacha20poly1305 key")`.
