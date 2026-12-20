@@ -113,6 +113,14 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Parser)]
 #[command(version, about = "Post-quantum (ML-KEM-768) file and text encryption")]
 struct Cli {
+    /// Print only what was asked for: no progress or status messages (errors
+    /// and warnings still appear, and the exit status tells success)
+    #[arg(short, long, global = true)]
+    quiet: bool,
+    /// Print the result as one line of JSON on stdout, for scripts. Needs -o
+    /// wherever the output would otherwise go to stdout; errors are JSON too
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -253,6 +261,200 @@ enum Cmd {
     },
 }
 
+/// What the program says besides its result: `--quiet` hides status messages,
+/// `--json` replaces everything with one JSON object on stdout.
+mod ui {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static QUIET: AtomicBool = AtomicBool::new(false);
+    static JSON: AtomicBool = AtomicBool::new(false);
+    static COMMAND: Mutex<&'static str> = Mutex::new("");
+    static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub fn start(quiet: bool, json: bool, command: &'static str) {
+        QUIET.store(quiet || json, Ordering::Relaxed);
+        JSON.store(json, Ordering::Relaxed);
+        *COMMAND.lock().unwrap() = command;
+    }
+
+    pub fn json() -> bool {
+        JSON.load(Ordering::Relaxed)
+    }
+
+    /// Status messages and plain-text results are wanted.
+    pub fn chatty() -> bool {
+        !QUIET.load(Ordering::Relaxed)
+    }
+
+    pub fn command() -> &'static str {
+        *COMMAND.lock().unwrap()
+    }
+
+    /// A warning: shown on stderr, or (with `--json`) kept for the result.
+    pub fn warn(msg: String) {
+        if json() {
+            WARNINGS.lock().unwrap().push(msg);
+        } else {
+            eprintln!("warning: {msg}");
+        }
+    }
+
+    pub fn warnings() -> Vec<String> {
+        std::mem::take(&mut *WARNINGS.lock().unwrap())
+    }
+}
+
+/// A status message on stderr, unless `--quiet` or `--json`.
+macro_rules! info {
+    ($($arg:tt)*) => {
+        if ui::chatty() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
+/// A plain-text result on stdout, unless `--quiet` or `--json`.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        if ui::chatty() {
+            println!($($arg)*);
+        }
+    };
+}
+
+/// A warning: always shown, but collected into the result with `--json`.
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        ui::warn(format!($($arg)*))
+    };
+}
+
+/// A signature that does not verify, so that scripts can tell it from an
+/// ordinary failure (`"code": "invalid_signature"` with `--json`).
+#[derive(Debug)]
+struct BadSignature(&'static str);
+
+impl std::fmt::Display for BadSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for BadSignature {}
+
+fn json_quote(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// The result of a command as one JSON object, built field by field. It is
+/// only printed with `--json`.
+struct Json(String);
+
+impl Json {
+    fn new(command: &str) -> Json {
+        Json(format!("{{\"ok\":true,\"command\":{}", json_quote(command)))
+    }
+
+    fn field(mut self, key: &str, value: String) -> Json {
+        self.0.push_str(&format!(",{}:{value}", json_quote(key)));
+        self
+    }
+
+    fn str(self, key: &str, value: &str) -> Json {
+        self.field(key, json_quote(value))
+    }
+
+    fn opt(self, key: &str, value: Option<&str>) -> Json {
+        self.field(key, value.map_or("null".into(), json_quote))
+    }
+
+    fn path(self, key: &str, value: &Path) -> Json {
+        self.str(key, &value.display().to_string())
+    }
+
+    fn opt_path(self, key: &str, value: Option<&Path>) -> Json {
+        let shown = value.map(|p| p.display().to_string());
+        self.opt(key, shown.as_deref())
+    }
+
+    fn bool(self, key: &str, value: bool) -> Json {
+        self.field(key, value.to_string())
+    }
+
+    fn num(self, key: &str, value: i64) -> Json {
+        self.field(key, value.to_string())
+    }
+
+    /// Print the object (with any warnings) if `--json` was given.
+    fn emit(self) {
+        if ui::json() {
+            println!("{}", self.finish());
+        }
+    }
+
+    fn finish(mut self) -> String {
+        let warnings = ui::warnings();
+        if !warnings.is_empty() {
+            let list: Vec<String> = warnings.iter().map(|w| json_quote(w)).collect();
+            self = self.field("warnings", format!("[{}]", list.join(",")));
+        }
+        self.0.push('}');
+        self.0
+    }
+}
+
+/// The failure object printed with `--json`.
+fn json_error(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut j = Json(format!(
+        "{{\"ok\":false,\"command\":{},\"error\":{}",
+        json_quote(ui::command()),
+        json_quote(&e.to_string())
+    ));
+    if e.downcast_ref::<BadSignature>().is_some() {
+        j = j.str("code", "invalid_signature");
+    }
+    j.finish()
+}
+
+impl Cmd {
+    fn name(&self) -> &'static str {
+        match self {
+            Cmd::Keygen { .. } => "keygen",
+            Cmd::Sign { .. } => "sign",
+            Cmd::Verify { .. } => "verify",
+            Cmd::Passwd { .. } => "passwd",
+            Cmd::Pubkey { .. } => "pubkey",
+            Cmd::Info { .. } => "info",
+            Cmd::Fingerprint { .. } => "fingerprint",
+            Cmd::Encrypt { .. } => "encrypt",
+            Cmd::Decrypt { .. } => "decrypt",
+        }
+    }
+}
+
+/// With `--json`, stdout carries only the result, so data may not go there too.
+fn json_needs_output(output: Option<&Path>) -> Result<()> {
+    if ui::json() && output.is_none_or(|p| p == Path::new("-")) {
+        return Err("--json needs -o FILE: stdout is used for the JSON result".into());
+    }
+    Ok(())
+}
+
 /// The command-line program; `src/main.rs` only calls this.
 pub fn main() {
     mem::harden();
@@ -262,14 +464,25 @@ pub fn main() {
             .downcast_ref::<io::Error>()
             .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe);
         if !closed {
-            eprintln!("error: {e}");
+            if ui::json() {
+                println!("{}", json_error(&*e));
+            } else {
+                eprintln!("error: {e}");
+            }
         }
         std::process::exit(1);
     }
 }
 
 fn run() -> Result<()> {
-    match Cli::parse().cmd {
+    let cli = Cli::parse();
+    ui::start(cli.quiet, cli.json, cli.cmd.name());
+    dispatch(cli.cmd)?.emit();
+    Ok(())
+}
+
+fn dispatch(cmd: Cmd) -> Result<Json> {
+    match cmd {
         Cmd::Keygen {
             name,
             no_passphrase,
@@ -281,11 +494,13 @@ fn run() -> Result<()> {
             keygen(&name, no_passphrase, pq_only, sign, &meta)
         }
         Cmd::Sign { key, input, output } => {
+            json_needs_output(output.as_deref())?;
             let sk = read_secret(&key)?;
             let mut r = open_in(input.as_deref())?;
             let mut w = open_out(output.as_deref(), false, false)?;
             sign(&sk, &mut r, &mut w)?;
-            w.finish()
+            w.finish()?;
+            Ok(Json::new("sign").opt_path("signature", output.as_deref()))
         }
         Cmd::Verify {
             key,
@@ -296,8 +511,10 @@ fn run() -> Result<()> {
             let sig = read_key_file(&signature)?;
             let mut r = open_in(input.as_deref())?;
             verify(&pk, &sig, &mut r)?;
-            println!("signature valid");
-            Ok(())
+            out!("signature valid");
+            Ok(Json::new("verify")
+                .bool("valid", true)
+                .str("signer", &fingerprint(&pk)))
         }
         Cmd::Encrypt {
             key,
@@ -310,6 +527,7 @@ fn run() -> Result<()> {
             allow_expired,
             armor,
         } => {
+            json_needs_output(output.as_deref())?;
             let signer = match &sign_with {
                 Some(path) => match read_secret(path)? {
                     SecKey::Sign(sk) => Some(sk),
@@ -344,9 +562,10 @@ fn run() -> Result<()> {
                 Some(p) => Recip::Pass(p),
                 None => Recip::Keys(&pks),
             };
-            if text.is_none()
-                && let Some(dir) = input.as_deref().filter(|p| p.is_dir())
-            {
+            let mut shredded = false;
+            let folder = text.is_none() && input.as_deref().is_some_and(|p| p.is_dir());
+            if folder {
+                let dir = input.as_deref().expect("checked above");
                 check_output_outside(dir, output.as_deref())?;
                 let mut w = open_out(output.as_deref(), !armor, false)?;
                 if armor {
@@ -358,31 +577,42 @@ fn run() -> Result<()> {
                 }
                 if shred {
                     w.finish_durable()?;
-                    return shred_tree(dir);
+                    shredded = shred_tree(dir)?;
+                } else {
+                    w.finish()?;
                 }
-                return w.finish();
-            }
-            let mut r: Box<dyn Read> = match (text, &input) {
-                (Some(t), _) => Box::new(io::Cursor::new(t.into_bytes())),
-                (None, i) => open_in(i.as_deref())?,
-            };
-            let mut w = open_out(output.as_deref(), !armor, false)?;
-            if armor {
-                let mut aw = ArmorWriter::new(&mut w);
-                encrypt_to(rcpt, opts, &mut r, &mut aw)?;
-                aw.finish()?;
             } else {
-                encrypt_to(rcpt, opts, &mut r, &mut w)?;
+                let mut r: Box<dyn Read> = match (text, &input) {
+                    (Some(t), _) => Box::new(io::Cursor::new(t.into_bytes())),
+                    (None, i) => open_in(i.as_deref())?,
+                };
+                let mut w = open_out(output.as_deref(), !armor, false)?;
+                if armor {
+                    let mut aw = ArmorWriter::new(&mut w);
+                    encrypt_to(rcpt, opts, &mut r, &mut aw)?;
+                    aw.finish()?;
+                } else {
+                    encrypt_to(rcpt, opts, &mut r, &mut w)?;
+                }
+                if shred {
+                    drop(r); // release the input before overwriting it
+                    w.finish_durable()?;
+                    let input = input.as_deref().expect("required by clap");
+                    shred_file(input)?;
+                    info!("shredded {}", input.display());
+                    shredded = true;
+                } else {
+                    w.finish()?;
+                }
             }
-            if shred {
-                drop(r); // release the input before overwriting it
-                w.finish_durable()?;
-                let input = input.as_deref().expect("required by clap");
-                shred_file(input)?;
-                eprintln!("shredded {}", input.display());
-                return Ok(());
-            }
-            w.finish()
+            Ok(Json::new("encrypt")
+                .opt_path("output", output.as_deref())
+                .num("recipients", pks.len() as i64)
+                .bool("passphrase", use_pass)
+                .bool("signed", sign_with.is_some())
+                .bool("folder", folder)
+                .bool("armor", armor)
+                .bool("shredded", shredded))
         }
         Cmd::Passwd { key, no_passphrase } => {
             let ask_new = || {
@@ -396,7 +626,10 @@ fn run() -> Result<()> {
                 &key,
                 || passphrase(false),
                 (!no_passphrase).then_some(&ask_new as &dyn Fn() -> Result<Zeroizing<String>>),
-            )
+            )?;
+            Ok(Json::new("passwd")
+                .path("key", &key)
+                .bool("encrypted", !no_passphrase))
         }
         Cmd::Pubkey {
             key,
@@ -404,21 +637,31 @@ fn run() -> Result<()> {
             created,
             output,
         } => {
+            json_needs_output(output.as_deref())?;
             let created = created.as_deref().map(parse_date).transpose()?;
             let meta = build_meta(&meta, created)?;
-            let text = public_key_file(&public_of(&read_secret(&key)?), &meta);
+            let pk = public_of(&read_secret(&key)?);
+            let text = public_key_file(&pk, &meta);
             let mut w = open_out(output.as_deref(), false, false)?;
             w.write_all(text.as_bytes())?;
-            w.finish()
+            w.finish()?;
+            Ok(Json::new("pubkey")
+                .opt_path("output", output.as_deref())
+                .str("fingerprint", &fingerprint(&pk)))
         }
         Cmd::Info { key } => {
             let (pk, meta) = read_public_full(&key)?;
-            print_info(&pk, &meta);
-            Ok(())
+            if !ui::json() {
+                print_info(&pk, &meta);
+            }
+            Ok(info_json(&pk, &meta))
         }
         Cmd::Fingerprint { key } => {
-            println!("{}", fingerprint(&read_public(&key)?));
-            Ok(())
+            let fp = fingerprint(&read_public(&key)?);
+            if !ui::json() {
+                println!("{fp}"); // the result itself, so --quiet keeps it
+            }
+            Ok(Json::new("fingerprint").str("fingerprint", &fp))
         }
         Cmd::Decrypt {
             key,
@@ -426,6 +669,7 @@ fn run() -> Result<()> {
             input,
             output,
         } => {
+            json_needs_output(output.as_deref())?;
             if verify_with.is_some() && output.as_deref().is_none_or(|p| p == Path::new("-")) {
                 return Err(
                     "--verify-with needs -o: the signature is checked after the data, \
@@ -445,22 +689,24 @@ fn run() -> Result<()> {
             };
             let mut r = dearmor(open_in(input.as_deref())?)?;
             let (cipher, header, archive) = read_header(unlock, &mut r)?;
-            if archive {
+            let signer = if archive {
                 let dest = output.as_deref().filter(|p| *p != Path::new("-")).ok_or(
                     "this file holds an encrypted folder; use -o DIR to say where to unpack it",
                 )?;
-                report_signature(
-                    extract_archive(&cipher, &header, &mut r, dest, expect.as_ref())?,
-                    expect.is_some(),
-                );
-                Ok(())
+                extract_archive(&cipher, &header, &mut r, dest, expect.as_ref())?
             } else {
                 let mut w = open_out(output.as_deref(), false, true)?;
                 let signer = decrypt_signed(&cipher, &header, &mut r, &mut w, expect.as_ref())?;
                 w.finish()?;
-                report_signature(signer, expect.is_some());
-                Ok(())
-            }
+                signer
+            };
+            report_signature(signer.as_deref(), expect.is_some());
+            Ok(Json::new("decrypt")
+                .opt_path("output", output.as_deref())
+                .bool("folder", archive)
+                .bool("signed", header_signed(&header))
+                .opt("signer", signer.as_deref())
+                .bool("signer_verified", signer.is_some() && expect.is_some()))
         }
     }
 }
@@ -1282,17 +1528,18 @@ fn decrypt_signed(
     let sig = Signature::<MlDsa65>::try_from(sig_bytes).map_err(|_| "signature is malformed")?;
     let m = signed_message(header, &tw.hasher.finalize());
     if !vk.verify_with_context(&m, SIGN_ENC_CTX, &sig) {
-        return Err(
-            "signature is INVALID: the file was altered, or the signature is forged".into(),
-        );
+        return Err(BadSignature(
+            "signature is INVALID: the file was altered, or the signature is forged",
+        )
+        .into());
     }
     Ok(Some(fp))
 }
 
-fn report_signature(signer: Option<String>, checked: bool) {
+fn report_signature(signer: Option<&str>, checked: bool) {
     match (signer, checked) {
-        (Some(fp), true) => eprintln!("signature valid, signed by {fp}"),
-        (Some(fp), false) => eprintln!(
+        (Some(fp), true) => info!("signature valid, signed by {fp}"),
+        (Some(fp), false) => info!(
             "note: signed by {fp}. The signature is valid, but nobody has checked who that is: \
              compare it with the sender's fingerprint, or use --verify-with"
         ),
@@ -1660,18 +1907,18 @@ fn shred_file(path: &Path) -> Result<()> {
 
 /// Shred every regular file under `dir` and remove the folders. Anything that
 /// was not encrypted (symlinks, special files) is left alone, with a warning.
-fn shred_tree(dir: &Path) -> Result<()> {
+fn shred_tree(dir: &Path) -> Result<bool> {
     let mut kept = false;
     shred_walk(dir, &mut kept)?;
     if kept {
-        eprintln!(
-            "warning: {} was not removed because it holds items that were not encrypted",
+        warn!(
+            "{} was not removed because it holds items that were not encrypted",
             dir.display()
         );
     } else {
-        eprintln!("shredded {}", dir.display());
+        info!("shredded {}", dir.display());
     }
-    Ok(())
+    Ok(!kept)
 }
 
 /// Returns after removing `dir` if nothing in it was kept; sets `kept` otherwise.
@@ -1713,10 +1960,7 @@ fn add_dir<W: Write>(b: &mut tar::Builder<W>, path: &Path, rel: &Path) -> Result
             b.append_path_with_name(&full, &name)
                 .map_err(|e| format!("{}: {e}", full.display()))?;
         } else {
-            eprintln!(
-                "warning: skipping {} (not a regular file or folder)",
-                full.display()
-            );
+            warn!("skipping {} (not a regular file or folder)", full.display());
         }
     }
     Ok(())
@@ -2032,6 +2276,29 @@ fn parse_meta<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Meta> {
     Ok(m)
 }
 
+fn info_json(pk: &PubKey, meta: &Meta) -> Json {
+    let now = today();
+    Json::new("info")
+        .str(
+            "type",
+            match pk {
+                PubKey::Hybrid(..) => "hybrid",
+                PubKey::Pq(_) => "ml-kem-768",
+                PubKey::Sign(_) => "signing",
+            },
+        )
+        .str("fingerprint", &fingerprint(pk))
+        .opt("created", meta.created.map(fmt_date).as_deref())
+        .opt("expires", meta.expires.map(fmt_date).as_deref())
+        .bool("expired", meta.expires.is_some_and(|d| d < now))
+        .field(
+            "days_left",
+            meta.expires
+                .map_or("null".into(), |d| (d - now).to_string()),
+        )
+        .opt("comment", meta.comment.as_deref())
+}
+
 fn print_info(pk: &PubKey, meta: &Meta) {
     let kind = match pk {
         PubKey::Hybrid(..) => "encryption key (X25519 + ML-KEM-768 hybrid)",
@@ -2249,11 +2516,20 @@ fn verify(pk: &PubKey, sig: &str, r: &mut dyn Read) -> Result<()> {
     if vk.verify_with_context(&digest, SIGN_CTX, &sig) {
         Ok(())
     } else {
-        Err("signature is INVALID: wrong key, or the file or signature was altered".into())
+        Err(
+            BadSignature("signature is INVALID: wrong key, or the file or signature was altered")
+                .into(),
+        )
     }
 }
 
-fn keygen(name: &Path, no_passphrase: bool, pq_only: bool, sign: bool, meta: &Meta) -> Result<()> {
+fn keygen(
+    name: &Path,
+    no_passphrase: bool,
+    pq_only: bool,
+    sign: bool,
+    meta: &Meta,
+) -> Result<Json> {
     // Ask for the passphrase before creating anything.
     let pass = if no_passphrase {
         None
@@ -2309,18 +2585,35 @@ fn keygen(name: &Path, no_passphrase: bool, pq_only: bool, sign: bool, meta: &Me
         let _ = fs::remove_file(&sec_path); // don't leave a half-created keypair
         return Err(e);
     }
-    eprintln!(
+    info!(
         "wrote {} (share this)\nwrote {} (keep secret!)",
         pub_path.display(),
         sec_path.display()
     );
-    if let Ok(pk) = read_public(&pub_path) {
-        eprintln!("fingerprint: {}", fingerprint(&pk));
-    }
+    let (pk, _) = read_public_full(&pub_path)?;
+    let fp = fingerprint(&pk);
+    info!("fingerprint: {fp}");
     if pass.is_none() {
-        eprintln!("warning: secret key is stored UNENCRYPTED");
+        warn!("secret key is stored UNENCRYPTED");
     }
-    Ok(())
+    Ok(Json::new("keygen")
+        .str(
+            "type",
+            if sign {
+                "signing"
+            } else if pq_only {
+                "ml-kem-768"
+            } else {
+                "hybrid"
+            },
+        )
+        .path("public_key", &pub_path)
+        .path("secret_key", &sec_path)
+        .str("fingerprint", &fp)
+        .bool("encrypted", pass.is_some())
+        .opt("created", meta.created.map(fmt_date).as_deref())
+        .opt("expires", meta.expires.map(fmt_date).as_deref())
+        .opt("comment", meta.comment.as_deref()))
 }
 
 fn write_new(path: &Path, contents: &str, secret: bool) -> Result<()> {
@@ -2336,8 +2629,8 @@ fn write_new(path: &Path, contents: &str, secret: bool) -> Result<()> {
         .write_all(contents.as_bytes())?;
     #[cfg(not(unix))]
     if secret {
-        eprintln!(
-            "warning: {} was created with the folder's default permissions; \
+        warn!(
+            "{} was created with the folder's default permissions; \
              make sure only you can read it",
             path.display()
         );
@@ -2392,9 +2685,9 @@ fn read_checked(path: &Path, allow_expired: bool) -> Result<PubKey> {
             if !allow_expired {
                 return Err(format!("{msg}; ask for a new one, or pass --allow-expired").into());
             }
-            eprintln!("warning: {msg}");
+            warn!("{msg}");
         } else if left <= EXPIRY_WARN_DAYS {
-            eprintln!(
+            info!(
                 "note: {} expires on {} (in {left} days)",
                 path.display(),
                 fmt_date(exp)
@@ -2524,9 +2817,9 @@ fn change_passphrase(
     w.write_all(text.as_bytes())?;
     w.finish()?;
     if ask_new.is_none() {
-        eprintln!("warning: secret key is now stored UNENCRYPTED");
+        warn!("secret key is now stored UNENCRYPTED");
     }
-    eprintln!("updated {}", path.display());
+    info!("updated {}", path.display());
     Ok(())
 }
 
@@ -4840,6 +5133,35 @@ mod tests {
             fs::create_dir_all(&d).unwrap();
             fs::write(d.join(name), bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn json_text_is_escaped_and_objects_are_well_formed() {
+        assert_eq!(json_quote("plain"), r#""plain""#);
+        assert_eq!(json_quote("a\"b\\c"), r#""a\"b\\c""#);
+        assert_eq!(json_quote("line\nbreak\ttab\r"), r#""line\nbreak\ttab\r""#);
+        assert_eq!(json_quote("\u{1}\u{1b}[31m"), r#""\u0001\u001b[31m""#);
+        assert_eq!(json_quote("ünï💥"), "\"ünï💥\"");
+        let j = Json::new("x")
+            .str("a", "b\"c")
+            .opt("n", None)
+            .opt("s", Some("v"))
+            .bool("t", true)
+            .num("i", -3)
+            .opt_path("p", Some(Path::new("dir/f")));
+        assert_eq!(
+            j.finish(),
+            r#"{"ok":true,"command":"x","a":"b\"c","n":null,"s":"v","t":true,"i":-3,"p":"dir/f"}"#
+        );
+    }
+
+    #[test]
+    fn errors_carry_a_code_only_for_bad_signatures() {
+        let plain: Box<dyn std::error::Error> = "disk full".into();
+        assert!(json_error(&*plain).contains(r#""ok":false"#));
+        assert!(!json_error(&*plain).contains("code"));
+        let bad: Box<dyn std::error::Error> = BadSignature("nope").into();
+        assert!(json_error(&*bad).contains(r#""code":"invalid_signature""#));
     }
 
     #[test]

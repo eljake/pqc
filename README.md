@@ -362,6 +362,55 @@ example a wrong passphrase) leaves an empty file, or wipes an existing one.
 A hybrid secret key decrypts hybrid files, and an ML-KEM-only key decrypts
 ML-KEM-only files; mixing them is rejected.
 
+## Scripting: `--quiet` and `--json`
+
+Two options for every command, accepted before or after the command name.
+
+**`-q, --quiet`** prints only what you asked for. The status lines (`wrote ...`,
+`fingerprint: ...`, `updated ...`, `shredded ...`, `signature valid`, notes about
+a signer or an expiring key) are gone. Results stay (`fingerprint`, `info` and
+decrypted data on stdout), and so do warnings and errors, because those are not
+something to hide. The exit status says whether it worked:
+`pqc verify -q -k alice.pub -s file.sig file && echo ok`.
+
+**`--json`** prints the result as one line of JSON on stdout, and nothing else on
+stdout or stderr. Warnings are collected in a `warnings` array. Because stdout
+belongs to the JSON, commands that would send data there (`encrypt`, `decrypt`,
+`sign`, `pubkey`) need `-o FILE` and fail without it.
+
+```sh
+$ pqc keygen --json --no-passphrase alice
+{"ok":true,"command":"keygen","type":"hybrid","public_key":"alice.pub","secret_key":"alice.sec","fingerprint":"d114c20c-...","encrypted":false,"created":"2026-12-20","expires":null,"comment":null,"warnings":["secret key is stored UNENCRYPTED"]}
+
+$ pqc verify --json -k alice-sign.pub -s report.sig report.pdf; echo $?
+{"ok":false,"command":"verify","error":"signature is INVALID: wrong key, or the file or signature was altered","code":"invalid_signature"}
+1
+```
+
+Every object has `ok` and `command`. A failure has `"ok": false` and an `error`
+message, and the exit status is 1 as always (the object is printed on stdout, so a
+script reads one place). `code` is `"invalid_signature"` for a signature that does
+not verify (from `verify` or `decrypt --verify-with`), which tells it apart from
+a missing file or a wrong key. Mistakes in the command line itself are reported
+by the argument parser as text, with status 2, before `--json` takes effect.
+
+| Command | Fields besides `ok`, `command` and `warnings` |
+| --- | --- |
+| `keygen` | `type` (`hybrid`, `ml-kem-768`, `signing`), `public_key`, `secret_key`, `fingerprint`, `encrypted`, `created`, `expires`, `comment` |
+| `encrypt` | `output`, `recipients`, `passphrase`, `signed`, `folder`, `armor`, `shredded` |
+| `decrypt` | `output`, `folder`, `signed`, `signer` (fingerprint or `null`), `signer_verified` (true only with `--verify-with`) |
+| `sign` | `signature` (the file written) |
+| `verify` | `valid` (always true; failure is an error), `signer` (fingerprint) |
+| `passwd` | `key`, `encrypted` |
+| `pubkey` | `output`, `fingerprint` |
+| `info` | `type`, `fingerprint`, `created`, `expires`, `expired`, `days_left`, `comment` |
+| `fingerprint` | `fingerprint` |
+
+Dates are `YYYY-MM-DD`; absent values are `null`; the field set of a command may
+grow in later versions, so read the fields you need and ignore the others.
+Passphrase prompts still go to the terminal (use `PQC_PASSPHRASE` and
+`PQC_NEW_PASSPHRASE` to avoid them).
+
 ## Memory hygiene
 
 On Linux, macOS and other Unix systems `pqc` protects secrets in memory, as far

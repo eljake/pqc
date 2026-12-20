@@ -44,7 +44,7 @@ Ideas for future versions of pqc. Not commitments, just a list.
 - [x] CI with GitHub Actions
 - [ ] Property-based tests (`proptest`)
 - [x] Benchmarks
-- [ ] `--quiet` and `--json` output for scripting
+- [x] `--quiet` and `--json` output for scripting
 - [ ] Shell completions and a man page
 
 ## Graphical interface
