@@ -78,7 +78,10 @@ jobs:
           "$bin" keygen --no-passphrase rec
           cp rec.pub rec.pub.orig
           "$bin" pubkey rec.sec -o rec.pub.new
-          cmp rec.pub.orig rec.pub.new
+          # same key line and fingerprint (keygen also writes metadata lines,
+          # which the secret key does not hold)
+          test "$(head -n 1 rec.pub.orig)" = "$(head -n 1 rec.pub.new)"
+          test "$("$bin" fingerprint rec.pub.orig)" = "$("$bin" fingerprint rec.pub.new)"
 
           # signatures: valid, then rejected for a changed file and a wrong key
           "$bin" keygen --no-passphrase --sign sg
