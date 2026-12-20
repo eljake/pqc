@@ -14,6 +14,8 @@
 //!             ML-KEM-768 ct | file key wrapped for that recipient (48 B)
 //! A single recipient uses mode 1/2; several use mode 3, where a random file
 //! key encrypts the chunks and is wrapped separately to every recipient.
+//! Bit 0x80 of the mode byte means the plaintext is a tar archive of a folder
+//! (written by `encrypt` when given a directory) rather than a single file.
 //! The version byte lets the format evolve: a reader rejects any version it
 //! does not know. Earlier releases wrote a 4-byte ASCII magic instead
 //! ("PQC1" = mode 1, "PQC2" = mode 2, "PQC3" = mode 3); those files are still
@@ -33,6 +35,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use zeroize::Zeroizing;
@@ -55,6 +59,7 @@ const FORMAT_VERSION: u8 = 4; // 1-3 were the ASCII digits of the legacy magics
 const MODE_PQ: u8 = 1;
 const MODE_HYBRID: u8 = 2;
 const MODE_MULTI: u8 = 3;
+const FLAG_ARCHIVE: u8 = 0x80; // mode bit: the plaintext is a tar archive of a folder
 const KIND_PQ: u8 = 1;
 const KIND_HYBRID: u8 = 2;
 const MAX_RECIPIENTS: usize = 1000;
@@ -158,12 +163,12 @@ enum Cmd {
         /// Public key (.pub)
         key: PathBuf,
     },
-    /// Encrypt a file (or stdin) to a public key
+    /// Encrypt a file, a folder (or stdin) to a public key
     Encrypt {
         /// Recipient public key (.pub); repeat for several recipients
         #[arg(short, long, required = true)]
         key: Vec<PathBuf>,
-        /// Input file (default: stdin)
+        /// Input file or folder (default: stdin)
         input: Option<PathBuf>,
         /// Output file (default: stdout)
         #[arg(short, long)]
@@ -172,14 +177,15 @@ enum Cmd {
         #[arg(short, long, conflicts_with = "input")]
         text: Option<String>,
     },
-    /// Decrypt a file (or stdin) with a secret key
+    /// Decrypt a file or an encrypted folder (or stdin) with a secret key
     Decrypt {
         /// Your secret key (.sec)
         #[arg(short, long)]
         key: PathBuf,
         /// Input file (default: stdin)
         input: Option<PathBuf>,
-        /// Output file (default: stdout)
+        /// Output file (default: stdout); for an encrypted folder, the new
+        /// folder to unpack it into (required, must not exist)
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -235,6 +241,14 @@ fn run() -> Result<()> {
                 .iter()
                 .map(|k| read_public(k))
                 .collect::<Result<Vec<_>>>()?;
+            if text.is_none()
+                && let Some(dir) = input.as_deref().filter(|p| p.is_dir())
+            {
+                check_output_outside(dir, output.as_deref())?;
+                let mut w = open_out(output.as_deref(), true, false)?;
+                encrypt_dir(&pks, dir, &mut w)?;
+                return w.finish();
+            }
             let mut r: Box<dyn Read> = match (text, input) {
                 (Some(t), _) => Box::new(io::Cursor::new(t.into_bytes())),
                 (None, i) => open_in(i.as_deref())?,
@@ -270,9 +284,17 @@ fn run() -> Result<()> {
         Cmd::Decrypt { key, input, output } => {
             let sk = read_secret(&key)?;
             let mut r = open_in(input.as_deref())?;
-            let mut w = open_out(output.as_deref(), false, true)?;
-            decrypt(&sk, &mut r, &mut w)?;
-            w.finish()
+            let (cipher, header, archive) = read_header(&sk, &mut r)?;
+            if archive {
+                let dest = output.as_deref().filter(|p| *p != Path::new("-")).ok_or(
+                    "this file holds an encrypted folder; use -o DIR to say where to unpack it",
+                )?;
+                extract_archive(&cipher, &header, &mut r, dest)
+            } else {
+                let mut w = open_out(output.as_deref(), false, true)?;
+                decrypt_stream(&cipher, &header, &mut r, &mut w)?;
+                w.finish()
+            }
         }
     }
 }
@@ -510,6 +532,12 @@ fn kem_part_len(kind: u8) -> Option<usize> {
 /// Encrypt to one or more recipients. A single recipient gets mode 1/2; several
 /// get mode 3, where a random file key is wrapped separately for each recipient.
 fn encrypt(pks: &[PubKey], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    encrypt_with(pks, false, r, w)
+}
+
+/// Like `encrypt`; `archive` marks the plaintext as a tar archive of a folder.
+fn encrypt_with(pks: &[PubKey], archive: bool, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    let flag = if archive { FLAG_ARCHIVE } else { 0 };
     if pks.is_empty() {
         return Err("no recipient given".into());
     }
@@ -518,13 +546,19 @@ fn encrypt(pks: &[PubKey], r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     }
     let (header, cipher) = if let [pk] = pks {
         let (kind, part, cipher) = encapsulate(pk)?;
-        let mut header = file_header(if kind == KIND_PQ { MODE_PQ } else { MODE_HYBRID });
+        let mut header = file_header(
+            flag | if kind == KIND_PQ {
+                MODE_PQ
+            } else {
+                MODE_HYBRID
+            },
+        );
         header.extend_from_slice(&part);
         (header, cipher)
     } else {
         let mut fk = Zeroizing::new([0u8; FILE_KEY_LEN]);
         getrandom::fill(&mut *fk).map_err(|e| e.to_string())?;
-        let mut header = file_header(MODE_MULTI);
+        let mut header = file_header(flag | MODE_MULTI);
         header.extend_from_slice(&(pks.len() as u16).to_be_bytes());
         for pk in pks {
             let (kind, part, wrap) = encapsulate(pk)?;
@@ -583,7 +617,19 @@ fn encrypt_stream(
     }
 }
 
+/// Decrypt a single-file ciphertext.
+#[cfg(test)]
 fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
+    let (cipher, header, archive) = read_header(sk, r)?;
+    if archive {
+        return Err("this file holds an encrypted folder; unpack it with `decrypt -o DIR`".into());
+    }
+    decrypt_stream(&cipher, &header, r, w)
+}
+
+/// Read and open the header. Returns the payload cipher, the raw header (the
+/// AAD of every chunk) and whether the plaintext is a folder archive.
+fn read_header(sk: &SecKey, r: &mut dyn Read) -> Result<(ChaCha20Poly1305, Vec<u8>, bool)> {
     const BAD_HEADER: &str = "not a pqc file (bad or truncated header)";
     if matches!(sk, SecKey::Sign(_)) {
         return Err("this is a signing key; it cannot decrypt".into());
@@ -593,6 +639,7 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
         return Err(BAD_HEADER.into());
     }
     let mut header = magic.to_vec();
+    let mut archive = false;
     let mode = if &magic == MAGIC {
         MODE_PQ
     } else if &magic == MAGIC2 {
@@ -605,7 +652,8 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
             return Err(BAD_HEADER.into());
         }
         header.push(mode[0]);
-        mode[0]
+        archive = mode[0] & FLAG_ARCHIVE != 0;
+        mode[0] & !FLAG_ARCHIVE
     } else if magic[..3] == *MAGIC_PREFIX {
         return Err(format!(
             "unsupported file format version {}: it was probably made by a newer pqc",
@@ -663,7 +711,11 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
         }
         found.ok_or("this secret key is not one of the recipients of this file")?
     } else if mode == MODE_PQ || mode == MODE_HYBRID {
-        let kind = if mode == MODE_PQ { KIND_PQ } else { KIND_HYBRID };
+        let kind = if mode == MODE_PQ {
+            KIND_PQ
+        } else {
+            KIND_HYBRID
+        };
         match (sk, kind) {
             (SecKey::Pq(_), KIND_HYBRID) => {
                 return Err(
@@ -687,7 +739,7 @@ fn decrypt(sk: &SecKey, r: &mut dyn Read, w: &mut dyn Write) -> Result<()> {
     } else {
         return Err(BAD_HEADER.into());
     };
-    decrypt_stream(&cipher, &header, r, w)
+    Ok((cipher, header, archive))
 }
 
 fn decrypt_stream(
@@ -716,6 +768,249 @@ fn decrypt_stream(
         }
         counter += 1;
     }
+}
+
+// ---------- folders ----------
+
+/// Messages from the thread that produces a stream to the one that consumes it.
+/// An explicit `Done` tells a clean end from a producer that died.
+enum Msg {
+    Data(Vec<u8>),
+    Done,
+    Failed(String),
+}
+
+struct ChanWriter(mpsc::SyncSender<Msg>);
+
+impl Write for ChanWriter {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0
+            .send(Msg::Data(b.to_vec()))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ChanReader {
+    rx: mpsc::Receiver<Msg>,
+    cur: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+impl ChanReader {
+    fn new(rx: mpsc::Receiver<Msg>) -> Self {
+        ChanReader {
+            rx,
+            cur: Vec::new(),
+            pos: 0,
+            done: false,
+        }
+    }
+}
+
+impl Read for ChanReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.pos < self.cur.len() {
+                let n = buf.len().min(self.cur.len() - self.pos);
+                buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if self.done {
+                return Ok(0);
+            }
+            match self.rx.recv() {
+                Ok(Msg::Data(v)) => {
+                    self.cur = v;
+                    self.pos = 0;
+                }
+                Ok(Msg::Done) => self.done = true,
+                Ok(Msg::Failed(m)) => return Err(io::Error::other(m)),
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "stream ended unexpectedly",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Refuse an output file inside the folder being encrypted (it would end up
+/// in its own archive).
+fn check_output_outside(dir: &Path, output: Option<&Path>) -> Result<()> {
+    let Some(out) = output.filter(|p| *p != Path::new("-")) else {
+        return Ok(());
+    };
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let (Ok(dir), Ok(parent)) = (fs::canonicalize(dir), fs::canonicalize(parent))
+        && parent.starts_with(&dir)
+    {
+        return Err(
+            "the output file is inside the folder being encrypted; put it elsewhere".into(),
+        );
+    }
+    Ok(())
+}
+
+fn add_dir<W: Write>(b: &mut tar::Builder<W>, path: &Path, rel: &Path) -> Result<()> {
+    let mut entries = fs::read_dir(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let (full, name) = (e.path(), rel.join(e.file_name()));
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            b.append_dir(&name, &full)
+                .map_err(|e| format!("{}: {e}", full.display()))?;
+            add_dir(b, &full, &name)?;
+        } else if ft.is_file() {
+            b.append_path_with_name(&full, &name)
+                .map_err(|e| format!("{}: {e}", full.display()))?;
+        } else {
+            eprintln!(
+                "warning: skipping {} (not a regular file or folder)",
+                full.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Write a tar archive of the contents of `dir` (regular files and folders
+/// only; owners, times and permissions are not recorded).
+fn tar_dir<W: Write>(dir: &Path, w: W) -> Result<()> {
+    let mut b = tar::Builder::new(w);
+    b.mode(tar::HeaderMode::Deterministic);
+    b.follow_symlinks(false);
+    add_dir(&mut b, dir, Path::new(""))?;
+    b.finish()?;
+    Ok(())
+}
+
+/// Encrypt a folder: it is archived on a second thread and the archive is
+/// encrypted as it is produced. If archiving fails, the ciphertext is left
+/// without a valid final chunk, so it cannot be mistaken for a complete one.
+fn encrypt_dir(pks: &[PubKey], dir: &Path, w: &mut dyn Write) -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel(4);
+    let done_tx = tx.clone();
+    thread::scope(|s| {
+        let producer = s.spawn(move || {
+            let res = (|| -> Result<()> {
+                let mut bw = BufWriter::with_capacity(CHUNK, ChanWriter(tx));
+                tar_dir(dir, &mut bw)?;
+                bw.flush()?;
+                Ok(())
+            })()
+            .map_err(|e| e.to_string()); // `String` can cross threads, `Box<dyn Error>` cannot
+            let _ = done_tx.send(match &res {
+                Ok(()) => Msg::Done,
+                Err(e) => Msg::Failed(e.clone()),
+            });
+            res
+        });
+        let mut reader = ChanReader::new(rx);
+        let enc = encrypt_with(pks, true, &mut reader, w);
+        drop(reader); // unblock the producer if encryption stopped early
+        let archived = producer.join().map_err(|_| "archiving thread panicked")?;
+        enc?;
+        Ok(archived?)
+    })
+}
+
+/// Unpack a tar stream into `dest` (which must exist). Only regular files and
+/// folders are accepted and nothing may land outside `dest`: the archive comes
+/// from whoever holds the public key, so it is treated as untrusted.
+fn unpack_tar(mut r: ChanReader, dest: &Path) -> Result<()> {
+    {
+        let mut ar = tar::Archive::new(&mut r);
+        ar.set_preserve_mtime(false);
+        for entry in ar.entries()? {
+            let mut entry = entry?;
+            let kind = entry.header().entry_type();
+            if !(kind.is_file() || kind.is_dir()) {
+                return Err(
+                    format!("unsupported entry in archive: {}", entry.path()?.display()).into(),
+                );
+            }
+            if !entry.unpack_in(dest)? {
+                return Err(format!("unsafe path in archive: {}", entry.path()?.display()).into());
+            }
+        }
+    }
+    // Read to the end of the stream: only then is it known to be complete.
+    io::copy(&mut r, &mut io::sink())?;
+    Ok(())
+}
+
+/// Removes a half-unpacked folder unless disarmed.
+struct TempDir(Option<PathBuf>);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+/// Decrypt a folder archive into the new folder `dest`. It is unpacked next to
+/// `dest` under a temporary name and renamed only if the whole stream
+/// authenticates, so a failure leaves nothing behind.
+fn extract_archive(
+    cipher: &ChaCha20Poly1305,
+    header: &[u8],
+    r: &mut dyn Read,
+    dest: &Path,
+) -> Result<()> {
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(format!("{}: already exists", dest.display()).into());
+    }
+    let mut name = dest.file_name().ok_or("invalid output folder")?.to_owned();
+    let mut rnd = [0u8; 6];
+    getrandom::fill(&mut rnd).map_err(|e| e.to_string())?;
+    name.push(format!(".{}.tmp", hex(&rnd)));
+    let tmp = dest.with_file_name(name);
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700); // decrypted plaintext: owner-only
+    }
+    b.create(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut guard = TempDir(Some(tmp.clone()));
+
+    let (tx, rx) = mpsc::sync_channel(4);
+    let done_tx = tx.clone();
+    thread::scope(|s| {
+        let tmp = &tmp;
+        let consumer =
+            s.spawn(move || unpack_tar(ChanReader::new(rx), tmp).map_err(|e| e.to_string()));
+        let dec = decrypt_stream(cipher, header, r, &mut ChanWriter(tx));
+        let _ = done_tx.send(match &dec {
+            Ok(()) => Msg::Done,
+            Err(e) => Msg::Failed(e.to_string()),
+        });
+        let unpacked = consumer.join().map_err(|_| "unpacking thread panicked")?;
+        // Report the unpacker's error first: if it gave up early, the
+        // decryptor's error is only a broken pipe.
+        unpacked?;
+        dec
+    })?;
+    fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    guard.0 = None;
+    Ok(())
 }
 
 // ---------- keys ----------
@@ -1529,7 +1824,11 @@ mod tests {
     fn legacy_files_still_decrypt() {
         // Rebuild the pre-version-byte layout: 4-byte ASCII magic, same body.
         for (sk, pk) in [pq_pair(), hybrid_pair()] {
-            let magic = if matches!(pk, PubKey::Pq(_)) { MAGIC } else { MAGIC2 };
+            let magic = if matches!(pk, PubKey::Pq(_)) {
+                MAGIC
+            } else {
+                MAGIC2
+            };
             let (_, part, cipher) = encapsulate(&pk).unwrap();
             let mut ct = magic.to_vec();
             ct.extend_from_slice(&part);
@@ -1860,5 +2159,289 @@ mod tests {
             Ok((SecKind::Sign, _))
         ));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---------- folders ----------
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pqc-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// All files and folders under `root` with their contents, sorted.
+    fn tree(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+        fn go(root: &Path, p: &Path, out: &mut Vec<(String, Option<Vec<u8>>)>) {
+            for e in fs::read_dir(p).unwrap() {
+                let path = e.unwrap().path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if path.is_dir() {
+                    out.push((rel, None));
+                    go(root, &path, out);
+                } else {
+                    out.push((rel, Some(fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        go(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    fn sample_folder(root: &Path) {
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        fs::create_dir_all(root.join("empty")).unwrap();
+        fs::write(root.join("top.txt"), b"hello").unwrap();
+        fs::write(root.join("zero"), b"").unwrap();
+        fs::write(root.join("a/b/data.bin"), vec![0x5a; 3 * CHUNK + 11]).unwrap();
+        fs::write(root.join("a/b/c/ünïcode name.txt"), "tëst").unwrap();
+    }
+
+    fn enc_dir(pks: &[PubKey], dir: &Path) -> Result<Vec<u8>> {
+        let mut ct = Vec::new();
+        encrypt_dir(pks, dir, &mut ct).map(|_| ct)
+    }
+
+    fn dec_dir(sk: &SecKey, ct: &[u8], dest: &Path) -> Result<()> {
+        let mut r = ct;
+        let (cipher, header, archive) = read_header(sk, &mut r)?;
+        assert!(archive);
+        extract_archive(&cipher, &header, &mut r, dest)
+    }
+
+    #[test]
+    fn folders_roundtrip() {
+        let root = scratch("folder-rt");
+        sample_folder(&root.join("src"));
+        let pairs = [hybrid_pair(), pq_pair()];
+        let pks: Vec<PubKey> = pairs
+            .iter()
+            .map(|(_, pk)| match pk {
+                PubKey::Pq(ek) => PubKey::Pq(ek.clone()),
+                PubKey::Hybrid(ek, x) => PubKey::Hybrid(ek.clone(), *x),
+                PubKey::Sign(_) => unreachable!(),
+            })
+            .collect();
+        // one recipient, then several
+        for (i, keys) in [&pks[..1], &pks[..]].into_iter().enumerate() {
+            let ct = enc_dir(keys, &root.join("src")).unwrap();
+            assert_eq!(ct[4] & FLAG_ARCHIVE, FLAG_ARCHIVE);
+            for (j, (sk, _)) in pairs.iter().enumerate().take(keys.len()) {
+                let dest = root.join(format!("out-{i}-{j}"));
+                dec_dir(sk, &ct, &dest).unwrap();
+                assert_eq!(tree(&dest), tree(&root.join("src")));
+            }
+        }
+        // no temporary folders left behind
+        assert!(
+            fs::read_dir(&root).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp"))
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn empty_folder_roundtrips() {
+        let root = scratch("folder-empty");
+        fs::create_dir(root.join("src")).unwrap();
+        let (sk, pk) = hybrid_pair();
+        let ct = enc_dir(&[pk], &root.join("src")).unwrap();
+        dec_dir(&sk, &ct, &root.join("out")).unwrap();
+        assert!(root.join("out").is_dir() && tree(&root.join("out")).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn single_file_decrypt_refuses_folders_and_flag_is_authenticated() {
+        let root = scratch("folder-flag");
+        sample_folder(&root.join("src"));
+        let (sk, pk) = hybrid_pair();
+        let ct = enc_dir(&[pk], &root.join("src")).unwrap();
+        let err = dec(&sk, &ct).unwrap_err().to_string();
+        assert!(err.contains("encrypted folder"), "{err}");
+        // clearing the flag turns it into a "file", but the header is authenticated
+        let mut t = ct.clone();
+        t[4] &= !FLAG_ARCHIVE;
+        assert!(dec(&sk, &t).is_err());
+        // a plain file never opens as a folder
+        let (sk2, pk2) = hybrid_pair();
+        let plain = enc(&pk2, b"x");
+        let mut t = plain.clone();
+        t[4] |= FLAG_ARCHIVE;
+        let mut r = &t[..];
+        assert!(read_header(&sk2, &mut r).is_ok()); // flag is read...
+        let dest = root.join("out");
+        let (cipher, header, _) = read_header(&sk2, &mut &t[..]).unwrap();
+        assert!(extract_archive(&cipher, &header, &mut &t[header.len()..], &dest).is_err()); // ...but AAD mismatch
+        assert!(!dest.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tampered_or_truncated_folders_leave_nothing() {
+        let root = scratch("folder-tamper");
+        sample_folder(&root.join("src"));
+        let (sk, pk) = hybrid_pair();
+        let ct = enc_dir(&[pk], &root.join("src")).unwrap();
+        let mut flipped = ct.clone();
+        let mid = ct.len() / 2;
+        flipped[mid] ^= 1;
+        for (i, bad) in [
+            flipped,
+            ct[..ct.len() - 1].to_vec(),
+            ct[..ct.len() / 2].to_vec(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dest = root.join(format!("out{i}"));
+            assert!(dec_dir(&sk, &bad, &dest).is_err(), "case {i}");
+            assert!(!dest.exists(), "case {i}: destination created");
+        }
+        // only the source folder remains: no temporary folders either
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn existing_destination_is_never_overwritten() {
+        let root = scratch("folder-exists");
+        sample_folder(&root.join("src"));
+        let (sk, pk) = hybrid_pair();
+        let ct = enc_dir(&[pk], &root.join("src")).unwrap();
+        fs::create_dir(root.join("out")).unwrap();
+        fs::write(root.join("out/keep"), b"mine").unwrap();
+        assert!(dec_dir(&sk, &ct, &root.join("out")).is_err());
+        assert_eq!(fs::read(root.join("out/keep")).unwrap(), b"mine");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tar archive with one hand-made entry, encrypted as a folder.
+    fn evil_archive(name: &[u8], kind: tar::EntryType, link: Option<&str>) -> (SecKey, Vec<u8>) {
+        let mut h = tar::Header::new_gnu();
+        h.as_old_mut().name[..name.len()].copy_from_slice(name); // bypasses the `..` check in set_path
+        h.set_entry_type(kind);
+        h.set_size(if kind == tar::EntryType::Regular {
+            4
+        } else {
+            0
+        });
+        h.set_mode(0o644);
+        if let Some(l) = link {
+            h.set_link_name(l).unwrap();
+        }
+        h.set_cksum();
+        let mut b = tar::Builder::new(Vec::new());
+        b.append(
+            &h,
+            if kind == tar::EntryType::Regular {
+                &b"evil"[..]
+            } else {
+                &b""[..]
+            },
+        )
+        .unwrap();
+        let tarball = b.into_inner().unwrap();
+        let (sk, pk) = hybrid_pair();
+        let mut ct = Vec::new();
+        encrypt_with(&[pk], true, &mut &tarball[..], &mut ct).unwrap();
+        (sk, ct)
+    }
+
+    #[test]
+    fn hostile_archives_are_rejected() {
+        let root = scratch("folder-evil");
+        let cases: [(&[u8], tar::EntryType, Option<&str>); 5] = [
+            (b"../escaped", tar::EntryType::Regular, None),
+            (b"a/../../escaped", tar::EntryType::Regular, None),
+            (b"link", tar::EntryType::Symlink, Some("/etc")),
+            (b"hard", tar::EntryType::Link, Some("somewhere")),
+            (b"fifo", tar::EntryType::Fifo, None),
+        ];
+        for (i, (name, kind, link)) in cases.into_iter().enumerate() {
+            let (sk, ct) = evil_archive(name, kind, link);
+            let dest = root.join("inner").join(format!("out{i}"));
+            fs::create_dir_all(root.join("inner")).unwrap();
+            assert!(dec_dir(&sk, &ct, &dest).is_err(), "case {i} accepted");
+            assert!(!dest.exists());
+            assert!(!root.join("escaped").exists() && !root.join("inner/escaped").exists());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_skipped_when_encrypting() {
+        let root = scratch("folder-symlink");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/real"), b"data").unwrap();
+        fs::write(root.join("secret"), b"outside").unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("src/link")).unwrap();
+        let (sk, pk) = hybrid_pair();
+        let ct = enc_dir(&[pk], &root.join("src")).unwrap();
+        dec_dir(&sk, &ct, &root.join("out")).unwrap();
+        assert_eq!(
+            tree(&root.join("out")),
+            vec![("real".to_string(), Some(b"data".to_vec()))]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_fails_encryption_without_a_valid_ciphertext() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("folder-unreadable");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/ok"), b"fine").unwrap();
+        fs::write(root.join("src/zz-locked"), b"nope").unwrap();
+        fs::set_permissions(
+            root.join("src/zz-locked"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        if fs::read(root.join("src/zz-locked")).is_ok() {
+            // running as root: permissions do not apply
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        let (sk, pk) = hybrid_pair();
+        let mut ct = Vec::new();
+        assert!(encrypt_dir(&[pk], &root.join("src"), &mut ct).is_err());
+        // whatever was written must not decrypt (no valid final chunk)
+        assert!(dec_dir_or_err(&sk, &ct, &root.join("out")));
+        assert!(!root.join("out").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn dec_dir_or_err(sk: &SecKey, ct: &[u8], dest: &Path) -> bool {
+        let mut r = ct;
+        match read_header(sk, &mut r) {
+            Err(_) => true,
+            Ok((cipher, header, _)) => extract_archive(&cipher, &header, &mut r, dest).is_err(),
+        }
+    }
+
+    #[test]
+    fn output_inside_the_folder_is_refused() {
+        let root = scratch("folder-outside");
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        assert!(check_output_outside(&root.join("src"), Some(&root.join("src/x.enc"))).is_err());
+        assert!(
+            check_output_outside(&root.join("src"), Some(&root.join("src/sub/x.enc"))).is_err()
+        );
+        assert!(check_output_outside(&root.join("src"), Some(&root.join("x.enc"))).is_ok());
+        assert!(check_output_outside(&root.join("src"), Some(&root.join("src2.enc"))).is_ok());
+        assert!(check_output_outside(&root.join("src"), None).is_ok());
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -130,6 +130,7 @@ pqc encrypt --key alice.pub -o notes.txt.enc notes.txt   # file to file
 pqc encrypt --key alice.pub notes.txt > notes.txt.enc    # file to stdout
 echo "hello" | pqc encrypt --key alice.pub -o msg.enc    # stdin
 pqc encrypt --key alice.pub --text "hello" -o msg.enc    # literal text
+pqc encrypt --key alice.pub -o photos.enc photos/        # a whole folder
 
 # several recipients: any one of them can decrypt
 pqc encrypt -k alice.pub -k bob.pub -o notes.txt.enc notes.txt
@@ -140,7 +141,7 @@ pqc encrypt -k alice.pub -k bob.pub -o notes.txt.enc notes.txt
 | `-k, --key <PUB>` | Recipient public key (required; repeat for several recipients, up to 1000) |
 | `-o, --output <FILE>` | Output file (default: stdout; `-` means stdout) |
 | `-t, --text <TEXT>` | Encrypt this text instead of a file or stdin |
-| `[INPUT]` | Input file (default: stdin; `-` means stdin) |
+| `[INPUT]` | Input file or folder (default: stdin; `-` means stdin) |
 
 With several `-k` options each recipient decrypts with their own secret key, and
 hybrid and ML-KEM-only keys can be mixed. Every recipient adds about 1.2 KB to
@@ -151,11 +152,41 @@ version or newer to decrypt; files from earlier versions are still readable.
 Ciphertext is binary. `pqc` refuses to write it to a terminal, so use `-o` or a
 redirect.
 
+### Encrypt a folder
+
+Give `encrypt` a folder instead of a file and it encrypts the whole tree into a
+single file. The folder is archived (tar) and encrypted as a stream, so nothing
+is written to disk unencrypted and large folders are fine. Decrypt it with `-o`
+naming a new folder:
+
+```sh
+pqc encrypt -k alice.pub -o photos.enc photos/
+pqc decrypt -k alice.sec -o photos-restored photos.enc
+```
+
+- Only regular files and folders are stored. Symlinks and special files are
+  skipped with a warning. File names, sizes and the folder structure are inside
+  the encryption, but the total size is visible.
+- Owners, permissions and timestamps are not stored: files come back owned by you,
+  with default permissions and the time of decryption. The new folder itself is
+  created owner-only (mode `0700`) on Unix.
+- The folder is unpacked under a temporary name next to the destination and
+  renamed into place only once the whole file has authenticated, so a wrong key
+  or damaged file leaves nothing behind. `-o` is required, and the destination
+  must not exist: `pqc` never merges into or overwrites a folder.
+- The archive comes from whoever holds your public key, so unpacking is strict:
+  anything other than regular files and folders, and any path that would leave
+  the destination (`..`, absolute paths), makes decryption fail.
+- Writing the output file inside the folder being encrypted is refused.
+- A folder file cannot be decrypted to stdout or a single file, and a normal file
+  cannot be unpacked as a folder. Folder files need this version or newer.
+
 ### Decrypt
 
 ```sh
 pqc decrypt --key alice.sec -o notes.txt notes.txt.enc
 pqc decrypt --key alice.sec msg.enc            # prints to stdout
+pqc decrypt --key alice.sec -o photos photos.enc   # an encrypted folder
 ```
 
 Decryption fails if the key is wrong or if the data was corrupted, truncated,
@@ -209,6 +240,8 @@ prefix is bound as AAD. Keys created by earlier releases use the `-v1:` prefix
 mode 2 (hybrid):     ephemeral X25519 public key (32 B) | ML-KEM-768 ciphertext (1088 B) | chunk*
 mode 1 (ML-KEM):     ML-KEM-768 ciphertext (1088 B) | chunk*
 mode 3 (recipients): recipient count (u16, big-endian) | entry* | chunk*
+
+mode | 0x80: the plaintext is a tar archive of a folder, not a single file
 
 entry = kind (1 = ML-KEM only, 2 = hybrid) | [ephemeral X25519 public key (32 B), hybrid only]
         | ML-KEM-768 ciphertext (1088 B) | wrapped file key (32 B + 16 B tag)
