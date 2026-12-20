@@ -3,3 +3,7 @@
 *.enc
 fancy.txt
 foobar.pub
+
+# ...except the public test keys and ciphertexts of the format test vectors
+!tests/vectors/*.sec
+!tests/vectors/*.enc
