@@ -490,20 +490,28 @@ dependencies = [
 
 [[package]]
 name = "pqc"
-version = "0.8.10"
+version = "0.8.11"
 dependencies = [
  "argon2",
  "chacha20poly1305",
- "clap",
  "getrandom",
  "hkdf",
  "libc",
  "ml-dsa",
  "ml-kem",
- "rpassword",
  "sha2",
  "tar",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "pqc-cli"
+version = "0.8.11"
+dependencies = [
+ "clap",
+ "pqc",
+ "rpassword",
  "zeroize",
 ]
 

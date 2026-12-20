@@ -357,7 +357,7 @@ fn message() -> Vec<u8> {
 
 /// Decrypt a vector with a secret key, returning the plaintext and signer.
 fn open_with(sk: &str, file: &str, expect: Option<&PubKey>) -> Result<(Vec<u8>, Option<String>)> {
-    let sk = read_secret(&vector(sk))?;
+    let sk = read_secret(&vector(sk), no_ask)?;
     let ct = dearmor(Box::new(io::Cursor::new(vbytes(file))))?;
     let mut r = BufReader::new(ct);
     let (cipher, header, archive) = read_header(Unlock::Key(&sk), &mut r)?;
@@ -480,9 +480,9 @@ fn vector_keys_and_metadata_parse() {
     assert!(meta.comment.unwrap().starts_with("TEST KEY"));
     assert!(meta.created.is_some());
     // the secret key matches the public one
-    let sk = read_secret(&vector("alice.sec")).unwrap();
+    let sk = read_secret(&vector("alice.sec"), no_ask).unwrap();
     assert_eq!(fingerprint(&public_of(&sk)), fingerprint(&pk));
-    let sk = read_secret(&vector("signer.sec")).unwrap();
+    let sk = read_secret(&vector("signer.sec"), no_ask).unwrap();
     assert_eq!(
         fingerprint(&public_of(&sk)),
         fingerprint(&read_public(&vector("signer.pub")).unwrap())
@@ -491,7 +491,7 @@ fn vector_keys_and_metadata_parse() {
 
 #[test]
 fn vector_folder_file_unpacks_to_the_listed_tree() {
-    let sk = read_secret(&vector("alice.sec")).unwrap();
+    let sk = read_secret(&vector("alice.sec"), no_ask).unwrap();
     let ct = vbytes("folder.enc");
     let mut r = &ct[..];
     let (cipher, header, archive) = read_header(Unlock::Key(&sk), &mut r).unwrap();

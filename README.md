@@ -24,6 +24,16 @@ cargo build --release
 
 Run the tests with `cargo test`.
 
+The repository is a Cargo workspace of two crates:
+
+| Crate | Path | What it is |
+| --- | --- | --- |
+| `pqc` | `.` | The library: all the cryptography and file handling, and a front-end-neutral API in `pqc::api` |
+| `pqc-cli` | `cli/` | The `pqc` command: argument parsing, passphrase prompts, `--quiet`/`--json` |
+
+The library has no terminal code and no command-line parser, which is what lets a
+graphical interface share it. See [Using the library](#using-the-library).
+
 Everything `pqc` parses from untrusted bytes (ciphertexts, armor, key files,
 signatures, the archive inside a folder file) is fuzzed with `cargo-fuzz`; see
 [`fuzz/README.md`](fuzz/README.md). `cargo test` also runs a short version of it.
@@ -410,6 +420,55 @@ Dates are `YYYY-MM-DD`; absent values are `null`; the field set of a command may
 grow in later versions, so read the fields you need and ignore the others.
 Passphrase prompts still go to the terminal (use `PQC_PASSPHRASE` and
 `PQC_NEW_PASSPHRASE` to avoid them).
+
+## Using the library
+
+`pqc::api` is the interface for programs that are not the command line (the
+planned GUI uses it). Every operation takes a request struct and returns a report
+struct. Nothing in it prompts, prints, reads environment variables or keeps global
+state:
+
+- **Passphrases** come from a callback (`Ask`), which is called only when one is
+  needed, so an unencrypted key never asks. A front end shows its own dialog; to
+  decline, the callback returns an error and the operation stops.
+- **Warnings and notes** (an expired key, an unencrypted key, an item left out of a
+  folder) go to a `Notify` sink; `Vec<Notice>` collects them.
+- **Progress and cancelling**: pass a `ProgressFn` and it is called after each
+  64 KiB block with the bytes done and the total, when known. Returning
+  `ControlFlow::Break(())` stops the operation, and `api::is_cancelled(&err)`
+  recognises the resulting error. A cancelled or failed operation leaves no output
+  file behind, because files are written to a temporary name and renamed only on
+  success.
+- **Errors** are `Err(Box<dyn Error>)` with a message fit to show. A signature that
+  does not verify is the type `pqc::BadSignature`, so it can be told from other
+  failures with `downcast_ref`.
+
+```rust
+use pqc::api::{self, Input, KeyKind, Recipients};
+
+let keys = [std::path::PathBuf::from("alice.pub")];
+let report = api::encrypt(
+    api::EncryptRequest {
+        to: Recipients::Keys(&keys),
+        input: Input::Path("report.pdf".into()),
+        output: Some("report.pdf.enc".into()),
+        armor: false,
+        sign_with: None,
+        allow_expired: false,
+        shred: false,
+        progress: None,
+    },
+    &mut Vec::new(), // notices
+)?;
+```
+
+The operations are `keygen`, `key_info`, `fingerprint_file`, `export_public`,
+`change_passphrase`, `sign`, `verify`, `encrypt` and `decrypt`. They block until
+done, so a GUI runs them on a worker thread. Call `pqc::mem::harden()` once at
+start-up, and `pqc::mem::lock_string` on a passphrase you hold, for the memory
+protection described under [Memory hygiene](#memory-hygiene).
+
+The API is not frozen yet: it may change before 1.0, as the GUI shows what it needs.
 
 ## Memory hygiene
 

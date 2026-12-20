@@ -1,0 +1,19 @@
+[package]
+name = "pqc-cli"
+description = "Command-line program for pqc: hybrid post-quantum file encryption"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pqc"
+path = "src/main.rs"
+bench = false
+# The library is also called `pqc`; keep their documentation apart.
+doc = false
+
+[dependencies]
+pqc = { path = ".." }
+clap = { version = "4.6.10", features = ["derive"] }
+rpassword = "7.5.5"
+zeroize = "1.9.2"

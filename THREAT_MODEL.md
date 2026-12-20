@@ -137,6 +137,15 @@ variable `PQC_PASSPHRASE` and Windows, is listed in the
 [README](README.md#memory-hygiene). Prefer the passphrase prompt to the
 environment variable.
 
+A program that uses the library (`pqc::api`) instead of the command line is
+responsible for the passphrase before and after the library sees it. The library
+asks for it through a callback and returns it as `Zeroizing<String>`, but a text
+field in a graphical toolkit keeps its own copies while the person types, and
+those are neither locked nor zeroed. The same goes for the `PQC_PASSPHRASE`-style
+shortcuts, which are a feature of the command line only. A GUI should use a
+dedicated password widget and call `pqc::mem::harden()` at start-up; until it
+does, treat its passphrase handling as weaker than the command line's.
+
 `--shred` overwrites the input once and deletes it, after the ciphertext is
 written and synced. On SSDs, copy-on-write and journaling file systems, and
 wherever backups or snapshots exist, old copies can remain. It is a convenience,

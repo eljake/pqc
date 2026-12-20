@@ -51,8 +51,11 @@ Ideas for future versions of pqc. Not commitments, just a list.
 
 Thanks to Alex for suggesting this.
 
-- [ ] Split a `pqc-core` library crate from the CLI (shared by the CLI and GUI)
-  - [ ] Pass passphrases in as parameters, not read from the terminal or `PQC_PASSPHRASE`
+- [x] Split the library from the CLI (shared by the CLI and GUI): the library is `pqc`, the command is `pqc-cli` in `cli/`
+  - [x] Pass passphrases in as parameters, not read from the terminal or `PQC_PASSPHRASE`
+  - [x] Warnings, progress and cancelling as data (`Notify`, `ProgressFn`), not printed
+  - [ ] A typed error enum instead of `Box<dyn Error>`, so a GUI can react to each failure
+  - [ ] Rename the library `pqc-core` if a third crate wants the name `pqc`
 - [ ] Desktop GUI as a separate binary (`egui`/`eframe` preferred)
   - [ ] Encrypt, decrypt, sign and verify with file pickers
   - [ ] Key generation, key list and passphrase change

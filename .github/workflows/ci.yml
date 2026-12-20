@@ -19,16 +19,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Clippy (benchmarks)
-        run: cargo clippy --locked --all-targets --features bench -- -D warnings
+        run: cargo clippy --locked -p pqc --all-targets --features bench -- -D warnings
 
       - name: Benchmarks still run
-        run: cargo bench --locked --features bench -- --quick
+        run: cargo bench --locked -p pqc --features bench -- --quick
 
   test:
     name: test (${{ matrix.os }})
@@ -45,7 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       - name: Build release binary
         run: cargo build --release --locked
