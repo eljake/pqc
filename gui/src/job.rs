@@ -420,6 +420,14 @@ mod tests {
             },
         );
         let (seen, _, _) = drive(&h, vec![], |_, _| {});
-        assert!(wakes.load(Ordering::Relaxed) > seen.len()); // each progress event, plus the end
+        // Each event is sent and then announced, so the count of wake-ups can
+        // trail what we have received: wait for the last one (progress events
+        // plus the end) instead of racing it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while wakes.load(Ordering::Relaxed) < seen.len() + 1 && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wakes.load(Ordering::Relaxed) > seen.len());
     }
 }
