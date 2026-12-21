@@ -1,10 +1,15 @@
 name: Release
 
-# Push a tag like v0.1.0 to build pqc for Windows, Linux and macOS and
-# publish a GitHub Release with the archives and a SHA-256 checksum file.
+# Push a tag like v0.1.0 to build pqc (the command line program) and pqc-gui
+# (the graphical interface) for Windows, Linux and macOS, and publish a GitHub
+# Release with the archives and a SHA-256 checksum file.
+#
+# Run it by hand from the Actions tab to do everything except publish: the
+# archives are kept as workflow artifacts for inspection.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -19,6 +24,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "Not a tag: dry run, nothing will be published."
+            exit 0
+          fi
           cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           tag_version="${GITHUB_REF_NAME#v}"
           if [ "$cargo_version" != "$tag_version" ]; then
@@ -69,7 +78,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dir="pqc-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          dir="pqc-${version}-${{ matrix.name }}"
           mkdir "$dir"
           if [ "${{ runner.os }}" = "Windows" ]; then
             bin="target/${{ matrix.target }}/release/pqc.exe"
@@ -92,9 +102,102 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-gui:
+    name: build GUI (${{ matrix.name }})
+    needs: check-version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: x86_64-windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: x86_64-linux
+            # an older runner, so the binary runs on older distributions too
+            # (it links the system C library, unlike the static command line build)
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: aarch64-macos
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: x86_64-macos
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p pqc-gui --target ${{ matrix.target }}
+
+      - name: Check what the Linux binary needs
+        if: runner.os == 'Linux'
+        run: |
+          ldd target/${{ matrix.target }}/release/pqc-gui
+          ! ldd target/${{ matrix.target }}/release/pqc-gui | grep "not found"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          dir="pqc-gui-${version}-${{ matrix.name }}"
+          bin="target/${{ matrix.target }}/release/pqc-gui"
+          mkdir "$dir" dist
+          cp README.md "$dir/"
+          case "${{ runner.os }}" in
+            Windows)
+              cp "$bin.exe" "$dir/pqc-gui.exe"
+              7z a "dist/$dir.zip" "$dir" > /dev/null
+              ;;
+            Linux)
+              cp "$bin" "$dir/pqc-gui"
+              tar czf "dist/$dir.tar.gz" "$dir"
+              ;;
+            macOS)
+              # A minimal application bundle, signed ad hoc (not notarized).
+              app="$dir/pqc.app"
+              mkdir -p "$app/Contents/MacOS"
+              cp "$bin" "$app/Contents/MacOS/pqc-gui"
+              cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>pqc</string>
+            <key>CFBundleDisplayName</key><string>pqc</string>
+            <key>CFBundleIdentifier</key><string>io.github.eljake.pqc</string>
+            <key>CFBundleExecutable</key><string>pqc-gui</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${version#v}</string>
+            <key>CFBundleVersion</key><string>${version#v}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+              plutil -lint "$app/Contents/Info.plist"
+              codesign --force --sign - "$app"
+              codesign --verify --verbose "$app"
+              ditto -c -k --keepParent "$dir" "dist/$dir.zip"
+              ;;
+          esac
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gui-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: build
+    if: github.ref_type == 'tag'
+    needs: [build, build-gui]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

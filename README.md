@@ -424,9 +424,23 @@ Passphrase prompts still go to the terminal (use `PQC_PASSPHRASE` and
 
 ## Graphical interface (prototype)
 
+Prebuilt apps are on the [Releases](https://github.com/eljake/pqc/releases) page,
+named `pqc-gui-…`, next to the command line archives. Check your download against
+`SHA256SUMS.txt`. To build it yourself:
+
 ```sh
 cargo run --release -p pqc-gui
 ```
+
+The apps are **not signed or notarized**, so the system warns the first time:
+
+- **macOS:** unzip, move `pqc.app` to Applications, then Control-click it and choose
+  Open (on macOS 15 and later: open it once, then Privacy & Security in System
+  Settings, Open Anyway). Or run `xattr -dr com.apple.quarantine pqc.app`.
+- **Windows:** SmartScreen shows "Windows protected your PC": choose More info,
+  then Run anyway.
+- **Linux:** `tar xzf`, then run `./pqc-gui`. It needs a desktop with the usual
+  file chooser portal (GNOME, KDE and most others have one) for the file dialogs.
 
 A window with four tabs, built with [egui](https://github.com/emilk/egui):
 

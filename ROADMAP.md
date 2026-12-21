@@ -68,7 +68,10 @@ Thanks to Alex for suggesting this.
   - [x] Run crypto on a background thread with progress for large files, and cancel
   - [ ] A password widget that does not leave copies of the passphrase (see the threat model)
   - [ ] Test with screen readers (VoiceOver, NVDA, Orca)
-- [ ] Release builds for the GUI on Windows, macOS and Linux (Linux can't use the static musl build)
+- [ ] Release builds for the GUI on Windows, macOS and Linux
+  - [x] Built and published with each release (Linux links glibc, built on an older runner)
+  - [ ] Sign and notarize on macOS and sign on Windows (needs paid developer accounts)
+  - [ ] An app icon, an AppImage or .deb for Linux, a Windows installer
 
 ## Distribution
 

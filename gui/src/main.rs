@@ -1,5 +1,9 @@
 //! `pqc-gui`: a graphical interface for pqc (prototype).
 
+// A Windows release build is a window program, not a console one: without this
+// a black console window opens behind it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod help;
 mod job;
