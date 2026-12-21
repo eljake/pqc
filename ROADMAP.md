@@ -56,11 +56,14 @@ Thanks to Alex for suggesting this.
   - [x] Warnings, progress and cancelling as data (`Notify`, `ProgressFn`), not printed
   - [ ] A typed error enum instead of `Box<dyn Error>`, so a GUI can react to each failure
   - [ ] Rename the library `pqc-core` if a third crate wants the name `pqc`
-- [ ] Desktop GUI as a separate binary (`egui`/`eframe` preferred)
-  - [ ] Encrypt, decrypt, sign and verify with file pickers
+- [ ] Desktop GUI as a separate binary (`egui`/`eframe` preferred): prototype in `gui/`
+  - [x] Encrypt and decrypt with file pickers, drag and drop and a passphrase dialog
+  - [ ] Sign and verify
   - [ ] Key generation, key list and passphrase change
-  - [ ] Show the fingerprint prominently when importing a key
-  - [ ] Run crypto on a background thread with progress for large files
+  - [x] Show the fingerprint prominently when adding a key (public keys when encrypting)
+  - [x] Run crypto on a background thread with progress for large files, and cancel
+  - [ ] A password widget that does not leave copies of the passphrase (see the threat model)
+  - [ ] Test with screen readers (VoiceOver, NVDA, Orca)
 - [ ] Release builds for the GUI on Windows, macOS and Linux (Linux can't use the static musl build)
 
 ## Distribution

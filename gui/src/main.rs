@@ -1,0 +1,21 @@
+//! `pqc-gui`: a graphical interface for pqc (prototype).
+
+mod app;
+mod job;
+
+fn main() -> eframe::Result {
+    // No core dumps, no ptrace by other processes (see THREAT_MODEL.md).
+    pqc::mem::harden();
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([640.0, 600.0])
+            .with_min_inner_size([520.0, 420.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "pqc",
+        options,
+        Box::new(|_cc| Ok(Box::new(app::App::default()))),
+    )
+}

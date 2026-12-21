@@ -1,12 +1,13 @@
 [workspace]
-members = ["cli"]
-# Plain `cargo build` / `cargo test` cover the library and the command line.
+members = ["cli", "gui"]
+# Plain `cargo build` / `cargo test` cover the library and the command line;
+# the GUI is built with `-p pqc-gui` (it pulls in a large toolkit).
 default-members = [".", "cli"]
 # A separate workspace (cargo-fuzz needs its own).
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.8.11"
+version = "0.9.0"
 edition = "2024"
 license = "GPL-3.0-only"
 

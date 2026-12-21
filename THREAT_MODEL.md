@@ -145,6 +145,10 @@ those are neither locked nor zeroed. The same goes for the `PQC_PASSPHRASE`-styl
 shortcuts, which are a feature of the command line only. A GUI should use a
 dedicated password widget and call `pqc::mem::harden()` at start-up; until it
 does, treat its passphrase handling as weaker than the command line's.
+The prototype `pqc-gui` is such a program: it calls `harden()`, keeps the passphrase
+in buffers that are zeroed when dropped, and hands it to the library at once, but
+the text box (egui) keeps its own copies while you type, so it is the weaker choice
+for now.
 
 `--shred` overwrites the input once and deletes it, after the ciphertext is
 written and synced. On SSDs, copy-on-write and journaling file systems, and

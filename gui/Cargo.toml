@@ -1,0 +1,17 @@
+[package]
+name = "pqc-gui"
+description = "Graphical interface for pqc (prototype)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pqc-gui"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+pqc = { path = ".." }
+eframe = "0.38.1"
+rfd = "0.18.0"
+zeroize = "1.9.2"

@@ -30,6 +30,7 @@ The repository is a Cargo workspace of two crates:
 | --- | --- | --- |
 | `pqc` | `.` | The library: all the cryptography and file handling, and a front-end-neutral API in `pqc::api` |
 | `pqc-cli` | `cli/` | The `pqc` command: argument parsing, passphrase prompts, `--quiet`/`--json` |
+| `pqc-gui` | `gui/` | A graphical interface (prototype): see [Graphical interface](#graphical-interface-prototype) |
 
 The library has no terminal code and no command-line parser, which is what lets a
 graphical interface share it. See [Using the library](#using-the-library).
@@ -420,6 +421,32 @@ Dates are `YYYY-MM-DD`; absent values are `null`; the field set of a command may
 grow in later versions, so read the fields you need and ignore the others.
 Passphrase prompts still go to the terminal (use `PQC_PASSPHRASE` and
 `PQC_NEW_PASSPHRASE` to avoid them).
+
+## Graphical interface (prototype)
+
+```sh
+cargo run --release -p pqc-gui
+```
+
+A window with two tabs, built with [egui](https://github.com/emilk/egui):
+
+- **Encrypt** a file or a folder (choose it, or drop it on the window) to one or
+  more public keys, or to a passphrase. Each chosen key shows its fingerprint,
+  comment and expiry, so you can check it with its owner before you use it.
+  Expired keys and signing keys are refused. An option writes the result as text.
+- **Decrypt** with your secret key or a passphrase.
+- A **passphrase dialog** appears when one is needed (and never for an unencrypted
+  key). A new passphrase is asked for twice and must meet the length rule.
+- The work runs on a **background thread** with a progress bar and a **Cancel**
+  button; a cancelled or failed run writes nothing. You are asked before an
+  existing file is replaced.
+
+It is a prototype: it cannot yet make keys, sign or verify, or change a key's
+passphrase, and it has not been tested with screen readers. The passphrase field is a normal toolkit text box,
+whose copies of what you type are not locked or wiped (see the
+[threat model](THREAT_MODEL.md#secrets-in-memory)); for sensitive use, the
+command line is the more careful choice for now. It is not part of the release
+builds yet.
 
 ## Using the library
 

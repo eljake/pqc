@@ -1,0 +1,425 @@
+//! Running an operation on a worker thread, with no GUI code in it.
+//!
+//! The window starts a job and then polls `Handle::events`. The worker
+//! reports progress, and when the library needs a passphrase it sends an
+//! `Event::Ask` and waits for the window's answer, so the passphrase dialog
+//! is the window's business and the library never blocks the interface.
+
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::thread;
+
+use pqc::api::{self, Input, Notice, Progress, Recipients};
+use zeroize::Zeroizing;
+
+pub enum Op {
+    Encrypt(EncryptJob),
+    Decrypt(DecryptJob),
+}
+
+pub enum Target {
+    /// Public key files (`.pub`).
+    Keys(Vec<PathBuf>),
+    Passphrase,
+}
+
+pub struct EncryptJob {
+    pub to: Target,
+    /// A file or a folder.
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub armor: bool,
+}
+
+pub struct DecryptJob {
+    /// The secret key, or `None` for a file encrypted with a passphrase.
+    pub key: Option<PathBuf>,
+    pub input: PathBuf,
+    /// A file, or the new folder for an encrypted folder.
+    pub output: PathBuf,
+}
+
+/// Why a passphrase is wanted, so that the dialog can say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// Unlock the secret key.
+    UnlockKey,
+    /// The file was encrypted with a passphrase.
+    FilePassphrase,
+    /// Choose the passphrase to encrypt with (asked for twice).
+    NewPassphrase,
+}
+
+/// The worker waits for `reply`: `Some` passphrase, or `None` if the person
+/// cancelled, which cancels the whole job.
+pub struct AskRequest {
+    pub purpose: Purpose,
+    pub reply: SyncSender<Option<Zeroizing<String>>>,
+}
+
+pub enum Event {
+    Progress(Progress),
+    Ask(AskRequest),
+    Done(Outcome),
+}
+
+pub enum Summary {
+    Encrypted(api::EncryptReport),
+    Decrypted(api::DecryptReport),
+}
+
+pub struct Outcome {
+    pub result: Result<Summary, String>,
+    /// Stopped by the person (the cancel button, or declining a passphrase).
+    pub cancelled: bool,
+    pub notices: Vec<Notice>,
+}
+
+pub struct Handle {
+    pub events: Receiver<Event>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Handle {
+    /// Ask the job to stop; it does so after the block it is working on, and
+    /// leaves no output file behind.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Start `op` on its own thread. `wake` is called after every event so the
+/// window repaints (`ctx.request_repaint()`).
+pub fn spawn(op: Op, wake: impl Fn() + Send + Sync + 'static) -> Handle {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = Handle {
+        events: rx,
+        cancel: cancel.clone(),
+    };
+    thread::spawn(move || {
+        let wake = Arc::new(wake);
+        let outcome = run(op, &tx, &cancel, &wake);
+        let _ = tx.send(Event::Done(outcome));
+        wake();
+    });
+    handle
+}
+
+fn run(
+    op: Op,
+    tx: &Sender<Event>,
+    cancel: &Arc<AtomicBool>,
+    wake: &Arc<impl Fn() + Send + Sync + 'static>,
+) -> Outcome {
+    let ask = |purpose: Purpose| -> pqc::Result<Zeroizing<String>> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(Event::Ask(AskRequest { purpose, reply }))
+            .map_err(|_| "the window was closed")?;
+        wake();
+        match answer.recv() {
+            Ok(Some(p)) => Ok(p),
+            _ => {
+                cancel.store(true, Ordering::Relaxed);
+                Err("cancelled".into())
+            }
+        }
+    };
+    let progress: api::ProgressFn = {
+        let (tx, cancel, wake) = (tx.clone(), cancel.clone(), wake.clone());
+        Box::new(move |p| {
+            let _ = tx.send(Event::Progress(p));
+            wake();
+            if cancel.load(Ordering::Relaxed) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    };
+
+    let mut notices = Vec::new();
+    let result = match op {
+        Op::Encrypt(job) => {
+            let new = || ask(Purpose::NewPassphrase);
+            let keys = match &job.to {
+                Target::Keys(k) => k.clone(),
+                Target::Passphrase => Vec::new(),
+            };
+            api::encrypt(
+                api::EncryptRequest {
+                    to: match job.to {
+                        Target::Keys(_) => Recipients::Keys(&keys),
+                        Target::Passphrase => Recipients::Passphrase(&new),
+                    },
+                    input: Input::Path(job.input),
+                    output: Some(job.output),
+                    armor: job.armor,
+                    sign_with: None,
+                    allow_expired: false,
+                    shred: false,
+                    progress: Some(progress),
+                },
+                &mut notices,
+            )
+            .map(Summary::Encrypted)
+        }
+        Op::Decrypt(job) => {
+            let purpose = if job.key.is_some() {
+                Purpose::UnlockKey
+            } else {
+                Purpose::FilePassphrase
+            };
+            let unlock = || ask(purpose);
+            api::decrypt(
+                api::DecryptRequest {
+                    key: job.key.as_deref(),
+                    ask: &unlock,
+                    verify_with: None,
+                    input: Some(job.input),
+                    output: Some(job.output),
+                    progress: Some(progress),
+                },
+                &mut notices,
+            )
+            .map(Summary::Decrypted)
+        }
+    };
+    let cancelled = cancel.load(Ordering::Relaxed);
+    Outcome {
+        result: result.map_err(|e| {
+            if cancelled || api::is_cancelled(&*e) {
+                "cancelled".to_string()
+            } else {
+                e.to_string()
+            }
+        }),
+        cancelled,
+        notices,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pqc-gui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn keypair(dir: &Path) -> (PathBuf, PathBuf) {
+        let r = api::keygen(
+            &api::KeygenRequest {
+                name: &dir.join("k"),
+                kind: api::KeyKind::Hybrid,
+                passphrase: None,
+                meta: Default::default(),
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        (r.public_key, r.secret_key)
+    }
+
+    /// Plays the part of the window: answers passphrase requests from
+    /// `answers` (in order), collects progress, and returns the outcome.
+    fn drive(
+        h: &Handle,
+        mut answers: Vec<Option<&str>>,
+        mut on_progress: impl FnMut(&Handle, Progress),
+    ) -> (Vec<Progress>, Vec<Purpose>, Outcome) {
+        answers.reverse();
+        let (mut seen, mut asked) = (Vec::new(), Vec::new());
+        loop {
+            match h
+                .events
+                .recv_timeout(Duration::from_secs(60))
+                .expect("job stalled")
+            {
+                Event::Progress(p) => {
+                    seen.push(p);
+                    on_progress(h, p);
+                }
+                Event::Ask(a) => {
+                    asked.push(a.purpose);
+                    let reply = answers.pop().expect("unexpected passphrase request");
+                    a.reply
+                        .send(reply.map(|s| Zeroizing::new(s.to_string())))
+                        .unwrap();
+                }
+                Event::Done(o) => return (seen, asked, o),
+            }
+        }
+    }
+
+    fn leftovers(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count()
+    }
+
+    #[test]
+    fn encrypts_and_decrypts_with_keys_and_reports_progress() {
+        let d = scratch("keys");
+        let (public, secret) = keypair(&d);
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(d.join("a.bin"), &data).unwrap();
+
+        let h = spawn(
+            Op::Encrypt(EncryptJob {
+                to: Target::Keys(vec![public]),
+                input: d.join("a.bin"),
+                output: d.join("a.enc"),
+                armor: false,
+            }),
+            || {},
+        );
+        let (seen, asked, out) = drive(&h, vec![], |_, _| {});
+        assert!(asked.is_empty(), "keys without a passphrase must not ask");
+        assert!(
+            matches!(out.result, Ok(Summary::Encrypted(_))),
+            "{:?}",
+            out.result.err()
+        );
+        assert!(!seen.is_empty() && seen.windows(2).all(|w| w[0].done < w[1].done));
+        assert_eq!(seen.last().unwrap().total, Some(300_000));
+
+        let h = spawn(
+            Op::Decrypt(DecryptJob {
+                key: Some(secret),
+                input: d.join("a.enc"),
+                output: d.join("a.out"),
+            }),
+            || {},
+        );
+        let (_, asked, out) = drive(&h, vec![], |_, _| {});
+        assert!(asked.is_empty());
+        assert!(out.result.is_ok() && !out.cancelled);
+        assert_eq!(std::fs::read(d.join("a.out")).unwrap(), data);
+    }
+
+    #[test]
+    fn passphrase_dialogs_are_asked_for_and_answered() {
+        let d = scratch("pass");
+        std::fs::write(d.join("a.txt"), "by passphrase").unwrap();
+        let h = spawn(
+            Op::Encrypt(EncryptJob {
+                to: Target::Passphrase,
+                input: d.join("a.txt"),
+                output: d.join("a.enc"),
+                armor: true,
+            }),
+            || {},
+        );
+        let (_, asked, out) = drive(&h, vec![Some("a long enough passphrase")], |_, _| {});
+        assert_eq!(asked, [Purpose::NewPassphrase]);
+        assert!(out.result.is_ok());
+
+        let run = |answer| {
+            let h = spawn(
+                Op::Decrypt(DecryptJob {
+                    key: None,
+                    input: d.join("a.enc"),
+                    output: d.join("a.out"),
+                }),
+                || {},
+            );
+            drive(&h, vec![answer], |_, _| {})
+        };
+        // a wrong passphrase is an error, not "cancelled"
+        let (_, asked, out) = run(Some("not the passphrase"));
+        assert_eq!(asked, [Purpose::FilePassphrase]);
+        assert!(!out.cancelled);
+        assert!(out.result.is_err_and(|e| e != "cancelled"));
+        assert!(!d.join("a.out").exists());
+        // declining the dialog cancels the job
+        let (_, _, out) = run(None);
+        assert!(out.cancelled && out.result.is_err_and(|e| e == "cancelled"));
+        assert!(!d.join("a.out").exists());
+        // the right one works
+        let (_, _, out) = run(Some("a long enough passphrase"));
+        assert!(out.result.is_ok());
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.out")).unwrap(),
+            "by passphrase"
+        );
+        assert_eq!(leftovers(&d), 0);
+    }
+
+    #[test]
+    fn cancel_stops_the_job_and_leaves_nothing() {
+        let d = scratch("cancel");
+        let (public, secret) = keypair(&d);
+        std::fs::write(d.join("big.bin"), vec![9u8; 2_000_000]).unwrap();
+        let h = spawn(
+            Op::Encrypt(EncryptJob {
+                to: Target::Keys(vec![public]),
+                input: d.join("big.bin"),
+                output: d.join("big.enc"),
+                armor: false,
+            }),
+            || {},
+        );
+        let (seen, _, out) = drive(&h, vec![], |h, p| {
+            if p.done > 100_000 {
+                h.cancel();
+            }
+        });
+        assert!(out.cancelled && out.result.is_err_and(|e| e == "cancelled"));
+        assert!(seen.last().unwrap().done < 2_000_000);
+        assert!(!d.join("big.enc").exists());
+        assert_eq!(leftovers(&d), 0);
+
+        // an ordinary failure comes back as text and is not "cancelled"
+        let h = spawn(
+            Op::Decrypt(DecryptJob {
+                key: Some(secret),
+                input: d.join("missing.enc"),
+                output: d.join("x"),
+            }),
+            || {},
+        );
+        let (_, _, out) = drive(&h, vec![], |_, _| {});
+        assert!(!out.cancelled);
+        assert!(out.result.is_err_and(|e| e.contains("missing.enc")));
+    }
+
+    #[test]
+    fn the_window_is_woken_for_each_event() {
+        use std::sync::atomic::AtomicUsize;
+        let d = scratch("wake");
+        let (public, _) = keypair(&d);
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        let h = spawn(
+            Op::Encrypt(EncryptJob {
+                to: Target::Keys(vec![public]),
+                input: d.join("a.txt"),
+                output: d.join("a.enc"),
+                armor: false,
+            }),
+            move || {
+                w.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let (seen, _, _) = drive(&h, vec![], |_, _| {});
+        assert!(wakes.load(Ordering::Relaxed) > seen.len()); // each progress event, plus the end
+    }
+}
