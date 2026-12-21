@@ -2083,6 +2083,26 @@ fn parse_secret_file(
     Err(format!("{}: not a valid secret key file", path.display()).into())
 }
 
+/// What the start of a secret key file says: the kind of key, and whether it
+/// is encrypted. Needs only the first line's prefix, never the secret itself.
+fn classify_secret(head: &str) -> Option<(KeyKind, bool)> {
+    let h = head.trim_start();
+    let table = [
+        (HYB_SEC_ENC_PREFIX, KeyKind::Hybrid, true),
+        (HYB_SEC_ENC_PREFIX_V1, KeyKind::Hybrid, true),
+        (SEC_ENC_PREFIX, KeyKind::MlKemOnly, true),
+        (SEC_ENC_PREFIX_V1, KeyKind::MlKemOnly, true),
+        (SIGN_SEC_ENC_PREFIX, KeyKind::Signing, true),
+        (HYB_SEC_PREFIX, KeyKind::Hybrid, false),
+        (SEC_PREFIX, KeyKind::MlKemOnly, false),
+        (SIGN_SEC_PREFIX, KeyKind::Signing, false),
+    ];
+    table
+        .into_iter()
+        .find(|(prefix, _, _)| h.starts_with(prefix))
+        .map(|(_, kind, encrypted)| (kind, encrypted))
+}
+
 /// Re-encrypt a secret key file under a new passphrase (`ask_new` is `Some`),
 /// or store it unencrypted (`None`). The old file stays intact until the new
 /// one has been written and checked to decrypt back to the same key.

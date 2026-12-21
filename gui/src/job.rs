@@ -18,6 +18,20 @@ use zeroize::Zeroizing;
 pub enum Op {
     Encrypt(EncryptJob),
     Decrypt(DecryptJob),
+    Keygen(KeygenJob),
+}
+
+pub struct KeygenJob {
+    /// The key folder (created if it does not exist).
+    pub dir: PathBuf,
+    /// The file name without extension: `<name>.pub` and `<name>.sec`.
+    pub name: String,
+    pub kind: api::KeyKind,
+    /// Protect the secret key with a passphrase, asked for with a dialog.
+    pub protect: bool,
+    pub comment: Option<String>,
+    /// For example `2y`; `None` never expires.
+    pub expires: Option<String>,
 }
 
 pub enum Target {
@@ -69,6 +83,7 @@ pub enum Event {
 pub enum Summary {
     Encrypted(api::EncryptReport),
     Decrypted(api::DecryptReport),
+    KeyCreated(api::KeygenReport),
 }
 
 pub struct Outcome {
@@ -187,6 +202,28 @@ fn run(
             )
             .map(Summary::Decrypted)
         }
+        Op::Keygen(job) => (|| -> pqc::Result<Summary> {
+            // Like the command line: ask for the passphrase before creating anything.
+            let pass = if job.protect {
+                Some(ask(Purpose::NewPassphrase)?)
+            } else {
+                None
+            };
+            crate::keys::ensure_dir(&job.dir)?;
+            let report = api::keygen(
+                &api::KeygenRequest {
+                    name: &job.dir.join(job.name.trim()),
+                    kind: job.kind,
+                    passphrase: pass.as_deref().map(String::as_str),
+                    meta: api::MetaInput {
+                        comment: job.comment,
+                        expires: job.expires,
+                    },
+                },
+                &mut notices,
+            )?;
+            Ok(Summary::KeyCreated(report))
+        })(),
     };
     let cancelled = cancel.load(Ordering::Relaxed);
     Outcome {
@@ -398,6 +435,66 @@ mod tests {
         let (_, _, out) = drive(&h, vec![], |_, _| {});
         assert!(!out.cancelled);
         assert!(out.result.is_err_and(|e| e.contains("missing.enc")));
+    }
+
+    fn keygen_job(dir: &Path, name: &str, protect: bool) -> Op {
+        Op::Keygen(KeygenJob {
+            dir: dir.to_path_buf(),
+            name: name.into(),
+            kind: api::KeyKind::Hybrid,
+            protect,
+            comment: Some("for tests".into()),
+            expires: Some("2y".into()),
+        })
+    }
+
+    #[test]
+    fn keys_are_created_in_a_new_folder_with_or_without_a_passphrase() {
+        let d = scratch("keygen").join("not/yet/there");
+
+        // unprotected: no dialog, and a warning comes back
+        let h = spawn(keygen_job(&d, "plain", false), || {});
+        let (_, asked, out) = drive(&h, vec![], |_, _| {});
+        assert!(asked.is_empty());
+        assert!(out.notices.iter().any(|n| n.text().contains("UNENCRYPTED")));
+        let Ok(Summary::KeyCreated(r)) = out.result else {
+            panic!("{:?}", out.result.err())
+        };
+        assert_eq!(r.comment.as_deref(), Some("for tests"));
+        assert!(r.expires.is_some() && !r.encrypted);
+        assert!(!api::secret_key_info(&r.secret_key).unwrap().encrypted);
+
+        // protected: the dialog is asked once, and the key is really encrypted
+        let h = spawn(keygen_job(&d, "locked", true), || {});
+        let (_, asked, out) = drive(&h, vec![Some("a long enough passphrase")], |_, _| {});
+        assert_eq!(asked, [Purpose::NewPassphrase]);
+        let Ok(Summary::KeyCreated(r)) = out.result else {
+            panic!("{:?}", out.result.err())
+        };
+        assert!(r.encrypted && out.notices.is_empty());
+        assert!(api::secret_key_info(&r.secret_key).unwrap().encrypted);
+        assert_eq!(crate::keys::scan(&d).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn declining_the_passphrase_or_reusing_a_name_creates_nothing() {
+        let d = scratch("keygen2");
+        let h = spawn(keygen_job(&d, "k", true), || {});
+        let (_, _, out) = drive(&h, vec![None], |_, _| {});
+        assert!(out.cancelled);
+        assert!(!d.join("k.pub").exists() && !d.join("k.sec").exists());
+
+        let h = spawn(keygen_job(&d, "k", false), || {});
+        assert!(drive(&h, vec![], |_, _| {}).2.result.is_ok());
+        let before = std::fs::read(d.join("k.sec")).unwrap();
+        let h = spawn(keygen_job(&d, "k", false), || {});
+        let (_, _, out) = drive(&h, vec![], |_, _| {});
+        assert!(!out.cancelled && out.result.is_err());
+        assert_eq!(
+            std::fs::read(d.join("k.sec")).unwrap(),
+            before,
+            "never overwritten"
+        );
     }
 
     #[test]

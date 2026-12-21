@@ -2,6 +2,7 @@
 
 mod app;
 mod job;
+mod keys;
 
 fn main() -> eframe::Result {
     // No core dumps, no ptrace by other processes (see THREAT_MODEL.md).

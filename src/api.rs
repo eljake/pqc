@@ -270,6 +270,29 @@ pub fn key_info(path: &Path) -> Result<KeyInfo> {
     })
 }
 
+/// What a secret key file is, without unlocking it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecretKeyInfo {
+    pub kind: KeyKind,
+    /// Protected by a passphrase.
+    pub encrypted: bool,
+}
+
+/// Look at a secret key file. Only the first few bytes are read (they say what
+/// kind of key it is and whether it is encrypted), so no passphrase is needed
+/// and the secret itself is never loaded.
+pub fn secret_key_info(path: &Path) -> Result<SecretKeyInfo> {
+    let mut head = Vec::new();
+    File::open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .take(64)
+        .read_to_end(&mut head)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    classify_secret(&String::from_utf8_lossy(&head))
+        .map(|(kind, encrypted)| SecretKeyInfo { kind, encrypted })
+        .ok_or_else(|| format!("{}: not a valid secret key file", path.display()).into())
+}
+
 /// The fingerprint of a public key file, to compare out of band.
 pub fn fingerprint_file(path: &Path) -> Result<String> {
     Ok(fingerprint(&read_public(path)?))

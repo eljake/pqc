@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "pqc"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "clap",
  "pqc",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-gui"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "eframe",
  "pqc",

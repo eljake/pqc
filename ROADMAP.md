@@ -59,7 +59,8 @@ Thanks to Alex for suggesting this.
 - [ ] Desktop GUI as a separate binary (`egui`/`eframe` preferred): prototype in `gui/`
   - [x] Encrypt and decrypt with file pickers, drag and drop and a passphrase dialog
   - [ ] Sign and verify
-  - [ ] Key generation, key list and passphrase change
+  - [x] Key generation and a key list (with fingerprints, expiry and passphrase status)
+  - [ ] Change or remove a key's passphrase, delete a key, remember the key folder
   - [x] Show the fingerprint prominently when adding a key (public keys when encrypting)
   - [x] Run crypto on a background thread with progress for large files, and cancel
   - [ ] A password widget that does not leave copies of the passphrase (see the threat model)

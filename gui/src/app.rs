@@ -10,8 +10,10 @@ use pqc::api::{self, KeyKind, Notice, Progress};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::job::{
-    self, AskRequest, DecryptJob, EncryptJob, Event, Handle, Op, Outcome, Purpose, Summary, Target,
+    self, AskRequest, DecryptJob, EncryptJob, Event, Handle, KeygenJob, Op, Outcome, Purpose,
+    Summary, Target,
 };
+use crate::keys::{self, EXPIRY_CHOICES, Entry};
 
 const GREEN: Color32 = Color32::from_rgb(70, 160, 90);
 const RED: Color32 = Color32::from_rgb(210, 70, 70);
@@ -21,6 +23,7 @@ const AMBER: Color32 = Color32::from_rgb(200, 150, 40);
 enum Tab {
     Encrypt,
     Decrypt,
+    Keys,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,10 +97,63 @@ struct AskDialog {
     just_opened: bool,
 }
 
+/// The key folder, what is in it, and the form for a new key.
+struct KeysState {
+    dir: PathBuf,
+    entries: Vec<Entry>,
+    scan_error: Option<String>,
+    /// Look at the folder again on the next frame.
+    needs_scan: bool,
+    name: String,
+    kind: api::KeyKind,
+    protect: bool,
+    comment: String,
+    /// An index into `EXPIRY_CHOICES`.
+    expiry: usize,
+}
+
+impl KeysState {
+    fn new() -> Self {
+        KeysState {
+            dir: keys::default_key_dir(),
+            entries: Vec::new(),
+            scan_error: None,
+            needs_scan: true,
+            name: String::new(),
+            kind: KeyKind::Hybrid,
+            protect: true,
+            comment: String::new(),
+            expiry: 0,
+        }
+    }
+
+    fn rescan(&mut self) {
+        self.needs_scan = false;
+        match keys::scan(&self.dir) {
+            Ok(e) => {
+                self.entries = e;
+                self.scan_error = None;
+            }
+            Err(e) => {
+                self.entries.clear();
+                self.scan_error = Some(e);
+            }
+        }
+    }
+}
+
+/// Something chosen on a key card, done after the cards are drawn.
+enum KeyAction {
+    EncryptTo(PathBuf),
+    DecryptWith(PathBuf),
+    Copy(String),
+}
+
 pub struct App {
     tab: Tab,
     enc: EncryptForm,
     dec: DecryptForm,
+    keys: KeysState,
     /// What each chosen public key says about itself.
     keyinfo: HashMap<PathBuf, Result<api::KeyInfo, String>>,
     phase: Phase,
@@ -123,6 +179,7 @@ impl Default for App {
                 key: None,
                 output: PathField::default(),
             },
+            keys: KeysState::new(),
             keyinfo: HashMap::new(),
             phase: Phase::Idle,
             ask: None,
@@ -223,6 +280,11 @@ impl App {
         let what = *what;
         if let Some(outcome) = finished {
             self.ask = None;
+            if matches!(outcome.result, Ok(Summary::KeyCreated(_))) {
+                self.keys.needs_scan = true;
+                self.keys.name.clear();
+                self.keys.comment.clear();
+            }
             self.phase = Phase::Finished { outcome, what };
         } else {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -237,7 +299,7 @@ impl App {
         match (dropped, self.tab) {
             (Some(p), Tab::Encrypt) => self.set_encrypt_input(p),
             (Some(p), Tab::Decrypt) => self.set_decrypt_input(p),
-            _ => {}
+            (_, Tab::Keys) | (None, _) => {}
         }
     }
 
@@ -359,7 +421,8 @@ impl App {
             self.enc.keys.remove(i);
         }
         if ui.button("Add public key…").clicked()
-            && let Some(p) = rfd::FileDialog::new()
+            && let Some(p) = self
+                .key_dialog()
                 .add_filter("Public key", &["pub"])
                 .pick_file()
         {
@@ -421,7 +484,8 @@ impl App {
                         None => ui.weak("Choose your secret key (.sec)"),
                     };
                     if ui.button("Choose…").clicked()
-                        && let Some(p) = rfd::FileDialog::new()
+                        && let Some(p) = self
+                            .key_dialog()
                             .add_filter("Secret key", &["sec"])
                             .pick_file()
                     {
@@ -458,12 +522,162 @@ impl App {
         Ok(())
     }
 
+    /// A file dialog that opens in the key folder, if there is one.
+    fn key_dialog(&self) -> rfd::FileDialog {
+        let d = rfd::FileDialog::new();
+        if self.keys.dir.is_dir() {
+            d.set_directory(&self.keys.dir)
+        } else {
+            d
+        }
+    }
+
+    // ---------- the key list ----------
+
+    fn keys_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Key folder").strong());
+        ui.horizontal(|ui| {
+            ui.monospace(self.keys.dir.display().to_string());
+            if ui.button("Change…").clicked()
+                && let Some(p) = rfd::FileDialog::new().pick_folder()
+            {
+                self.keys.dir = p;
+                self.keys.needs_scan = true;
+            }
+            if ui.button("Refresh").clicked() {
+                self.keys.needs_scan = true;
+            }
+        });
+        if let Some(e) = &self.keys.scan_error {
+            ui.colored_label(RED, e);
+        }
+        ui.add_space(6.0);
+
+        let mut action = None;
+        let (mine, others): (Vec<&Entry>, Vec<&Entry>) =
+            self.keys.entries.iter().partition(|e| e.is_mine());
+        ui.label(RichText::new(format!("Your keys ({})", mine.len())).strong());
+        if mine.is_empty() {
+            ui.weak("You have no keys in this folder yet. Create one below.");
+        }
+        for e in &mine {
+            key_card(ui, e, &mut action);
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("Public keys of others ({})", others.len())).strong());
+        if others.is_empty() {
+            ui.weak(
+                "Put a public key someone sent you (.pub) in the folder, and it shows up here.",
+            );
+        }
+        for e in &others {
+            key_card(ui, e, &mut action);
+        }
+        ui.add_space(6.0);
+        self.new_key_form(ui);
+
+        match action {
+            Some(KeyAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(KeyAction::EncryptTo(p)) => {
+                self.load_key(p);
+                self.enc.mode = EncryptMode::Keys;
+                self.tab = Tab::Encrypt;
+            }
+            Some(KeyAction::DecryptWith(p)) => {
+                self.dec.key = Some(p);
+                self.dec.mode = DecryptMode::Key;
+                self.tab = Tab::Decrypt;
+            }
+            None => {}
+        }
+    }
+
+    fn new_key_form(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new(RichText::new("Create a new key").strong())
+            .default_open(self.keys.entries.is_empty())
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.keys.name)
+                            .hint_text("for example: alice")
+                            .desired_width(220.0),
+                    );
+                });
+                let name_ok = keys::check_name(&self.keys.dir, &self.keys.name);
+                match &name_ok {
+                    Err(why) if !self.keys.name.trim().is_empty() => {
+                        ui.colored_label(RED, why);
+                    }
+                    Ok(()) => {
+                        let n = self.keys.name.trim();
+                        ui.weak(format!("Makes {n}.pub (to share) and {n}.sec (secret)."));
+                    }
+                    Err(_) => {}
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Type");
+                    ui.radio_value(&mut self.keys.kind, KeyKind::Hybrid, "Encryption");
+                    ui.radio_value(&mut self.keys.kind, KeyKind::Signing, "Signing");
+                });
+                if self.keys.kind == KeyKind::Signing {
+                    ui.weak("A signing key proves who wrote a file. It cannot encrypt or decrypt.");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Comment");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.keys.comment)
+                            .hint_text(
+                                "optional: your name or e-mail, shown to people who add your key",
+                            )
+                            .char_limit(200)
+                            .desired_width(360.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Expires");
+                    egui::ComboBox::from_id_salt("expiry")
+                        .selected_text(EXPIRY_CHOICES[self.keys.expiry].0)
+                        .show_ui(ui, |ui| {
+                            for (i, (label, _)) in EXPIRY_CHOICES.iter().enumerate() {
+                                ui.selectable_value(&mut self.keys.expiry, i, *label);
+                            }
+                        });
+                });
+                ui.checkbox(
+                    &mut self.keys.protect,
+                    "Protect the secret key with a passphrase (recommended)",
+                );
+                if !self.keys.protect {
+                    ui.colored_label(
+                        AMBER,
+                        "Without a passphrase, anyone who gets the .sec file can read your files.",
+                    );
+                }
+                ui.add_space(4.0);
+                let go = ui.add_enabled(name_ok.is_ok(), egui::Button::new("Create key"));
+                if go.clicked() {
+                    let comment = self.keys.comment.trim();
+                    let job = KeygenJob {
+                        dir: self.keys.dir.clone(),
+                        name: self.keys.name.trim().to_string(),
+                        kind: self.keys.kind,
+                        protect: self.keys.protect,
+                        comment: (!comment.is_empty()).then(|| comment.to_string()),
+                        expires: EXPIRY_CHOICES[self.keys.expiry].1.map(str::to_string),
+                    };
+                    self.launch(&ui.ctx().clone(), Op::Keygen(job), "Creating key");
+                }
+            });
+    }
+
     // ---------- start button, status, dialogs ----------
 
     fn action_row(&mut self, ui: &mut egui::Ui) {
         let (ready, label) = match self.tab {
             Tab::Encrypt => (self.encrypt_ready(), "Encrypt"),
             Tab::Decrypt => (self.decrypt_ready(), "Decrypt"),
+            Tab::Keys => return,
         };
         ui.horizontal(|ui| {
             let go = ui.add_enabled(ready.is_ok(), egui::Button::new(label));
@@ -478,6 +692,7 @@ impl App {
 
     fn begin(&mut self, ctx: &egui::Context) {
         match self.tab {
+            Tab::Keys => {}
             Tab::Encrypt => {
                 let (Some(input), Some(output)) = (self.enc.input.clone(), self.enc.output.path())
                 else {
@@ -559,6 +774,19 @@ impl App {
                         ui.colored_label(
                             GREEN,
                             format!("{what} encrypted to {to}: {}", at.unwrap_or_default()),
+                        );
+                    }
+                    Ok(Summary::KeyCreated(r)) => {
+                        let name = r
+                            .public_key
+                            .file_stem()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        ui.colored_label(GREEN, format!("Key “{name}” created."));
+                        ui.monospace(&r.fingerprint);
+                        ui.weak(
+                            "Give the .pub file to people who should encrypt to you, and keep the \
+                             .sec file secret and backed up: if it is lost, files encrypted to you \
+                             cannot be opened.",
                         );
                     }
                     Ok(Summary::Decrypted(r)) => {
@@ -725,6 +953,97 @@ impl App {
     }
 }
 
+/// One key: its fingerprint, dates, and what can be done with it.
+fn key_card(ui: &mut egui::Ui, e: &Entry, action: &mut Option<KeyAction>) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&e.name).strong());
+            if let Some(Ok(k)) = &e.info {
+                ui.weak(match k.kind {
+                    KeyKind::Hybrid => "encryption key",
+                    KeyKind::MlKemOnly => "encryption key (legacy ML-KEM only)",
+                    KeyKind::Signing => "signing key",
+                });
+            }
+        });
+        let expired = match &e.info {
+            Some(Ok(k)) => {
+                ui.horizontal(|ui| {
+                    ui.monospace(&k.fingerprint);
+                    if ui.small_button("Copy").clicked() {
+                        *action = Some(KeyAction::Copy(k.fingerprint.clone()));
+                    }
+                });
+                if let Some(c) = &k.comment {
+                    ui.label(c);
+                }
+                let mut dates = Vec::new();
+                if let Some(c) = &k.created {
+                    dates.push(format!("created {c}"));
+                }
+                match (&k.expires, k.days_left) {
+                    (Some(on), _) if k.expired => {
+                        ui.colored_label(RED, format!("Expired on {on}."));
+                    }
+                    (Some(on), Some(left)) if left <= 30 => {
+                        ui.colored_label(AMBER, format!("Expires {on} (in {left} days)."));
+                    }
+                    (Some(on), _) => dates.push(format!("expires {on}")),
+                    _ => {}
+                }
+                if !dates.is_empty() {
+                    ui.weak(dates.join(" · "));
+                }
+                k.expired
+            }
+            Some(Err(err)) => {
+                ui.colored_label(RED, err);
+                false
+            }
+            None => {
+                ui.weak("There is no .pub file for this key.");
+                false
+            }
+        };
+        let signing = |k: Option<&Result<api::KeyInfo, String>>| {
+            matches!(k, Some(Ok(i)) if i.kind == KeyKind::Signing)
+        };
+        match &e.secret_info {
+            Some(Ok(s)) if s.encrypted => {
+                ui.weak("The secret key is protected by a passphrase.");
+            }
+            Some(Ok(_)) => {
+                ui.colored_label(AMBER, "The secret key is NOT protected by a passphrase.");
+            }
+            Some(Err(err)) => {
+                ui.colored_label(RED, err);
+            }
+            None => {}
+        }
+        ui.horizontal(|ui| {
+            let can_encrypt = matches!(&e.info, Some(Ok(i)) if i.kind != KeyKind::Signing);
+            if let (Some(p), true) = (&e.public, can_encrypt)
+                && ui
+                    .add_enabled(!expired, egui::Button::new("Encrypt to this key"))
+                    .clicked()
+            {
+                *action = Some(KeyAction::EncryptTo(p.clone()));
+            }
+            if let Some(p) = &e.secret
+                && !signing(e.info.as_ref())
+                && matches!(&e.secret_info, Some(Ok(s)) if s.kind != KeyKind::Signing)
+                && ui.button("Use to decrypt").clicked()
+            {
+                *action = Some(KeyAction::DecryptWith(p.clone()));
+            }
+        });
+        if e.is_mine() && e.public.is_some() {
+            ui.weak("Share the .pub file. Never share the .sec file.");
+        }
+    });
+}
+
 /// A framed area for choosing an input: a dashed outline that lights up while
 /// a file is dragged over the window, so it is clear that dropping works.
 fn drop_zone<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -798,6 +1117,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.handle_drops(&ctx);
+        if self.keys.needs_scan {
+            self.keys.rescan();
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -810,13 +1132,17 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Encrypt, "Encrypt");
                     ui.selectable_value(&mut self.tab, Tab::Decrypt, "Decrypt");
+                    ui.selectable_value(&mut self.tab, Tab::Keys, "Keys");
                 });
                 ui.separator();
                 match self.tab {
                     Tab::Encrypt => self.encrypt_form(ui),
                     Tab::Decrypt => self.decrypt_form(ui),
+                    Tab::Keys => self.keys_tab(ui),
                 }
-                self.action_row(ui);
+                if self.tab != Tab::Keys {
+                    self.action_row(ui);
+                }
             });
             ui.separator();
             self.status(ui);

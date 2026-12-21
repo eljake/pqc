@@ -593,3 +593,46 @@ fn passphrase_changes_and_public_key_export() {
     );
     assert!(export(&no_prompt).is_ok());
 }
+
+#[test]
+fn secret_keys_can_be_classified_without_a_passphrase() {
+    let d = scratch("secinfo");
+    let plain = keypair(&d, "plain", KeyKind::Hybrid);
+    let info = api::secret_key_info(&plain.secret_key).unwrap();
+    assert_eq!(info.kind, KeyKind::Hybrid);
+    assert!(!info.encrypted);
+    assert_eq!(
+        api::secret_key_info(&keypair(&d, "sign", KeyKind::Signing).secret_key).unwrap(),
+        api::SecretKeyInfo {
+            kind: KeyKind::Signing,
+            encrypted: false
+        }
+    );
+    assert_eq!(
+        api::secret_key_info(&keypair(&d, "old", KeyKind::MlKemOnly).secret_key)
+            .unwrap()
+            .kind,
+        KeyKind::MlKemOnly
+    );
+
+    let locked = api::keygen(
+        &api::KeygenRequest {
+            name: &d.join("locked"),
+            kind: KeyKind::Signing,
+            passphrase: Some("correct horse battery"),
+            meta: Default::default(),
+        },
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let info = api::secret_key_info(&locked.secret_key).unwrap();
+    assert_eq!((info.kind, info.encrypted), (KeyKind::Signing, true));
+
+    // not a secret key: a public key, text, an empty file, a missing file
+    assert!(api::secret_key_info(&plain.public_key).is_err());
+    std::fs::write(d.join("note.txt"), "hello").unwrap();
+    std::fs::write(d.join("empty.sec"), "").unwrap();
+    assert!(api::secret_key_info(&d.join("note.txt")).is_err());
+    assert!(api::secret_key_info(&d.join("empty.sec")).is_err());
+    assert!(api::secret_key_info(&d.join("missing.sec")).is_err());
+}

@@ -428,21 +428,33 @@ Passphrase prompts still go to the terminal (use `PQC_PASSPHRASE` and
 cargo run --release -p pqc-gui
 ```
 
-A window with two tabs, built with [egui](https://github.com/emilk/egui):
+A window with three tabs, built with [egui](https://github.com/emilk/egui):
 
 - **Encrypt** a file or a folder (choose it, or drop it on the window) to one or
   more public keys, or to a passphrase. Each chosen key shows its fingerprint,
   comment and expiry, so you can check it with its owner before you use it.
   Expired keys and signing keys are refused. An option writes the result as text.
 - **Decrypt** with your secret key or a passphrase.
+- **Keys** lists the keys in your key folder and makes new ones. Your own keys
+  (those with a `.sec` file) show their fingerprint, comment, expiry and whether
+  the secret key is protected by a passphrase, with a button to encrypt to a key or
+  to use it for decrypting. Public keys that other people sent you can live in the
+  same folder and are listed separately. The fingerprint has a Copy button, for
+  checking it with the key's owner.
+  *Create a new key* takes a name, a type (encryption or signing), an optional
+  comment and expiry, and a passphrase (on by default; a warning shows if you turn
+  it off). The folder is `~/Library/Application Support/pqc/keys` on macOS,
+  `%APPDATA%\pqc\keys` on Windows and `~/.local/share/pqc/keys` on Linux, and you can
+  point the tab at any other folder. Existing keys are never overwritten.
 - A **passphrase dialog** appears when one is needed (and never for an unencrypted
   key). A new passphrase is asked for twice and must meet the length rule.
 - The work runs on a **background thread** with a progress bar and a **Cancel**
   button; a cancelled or failed run writes nothing. You are asked before an
   existing file is replaced.
 
-It is a prototype: it cannot yet make keys, sign or verify, or change a key's
-passphrase, and it has not been tested with screen readers. The passphrase field is a normal toolkit text box,
+It is a prototype: it cannot yet sign or verify, change or remove a key's
+passphrase, or delete a key, and it has not been tested with screen readers. It
+does not remember the key folder you chose between runs. The passphrase field is a normal toolkit text box,
 whose copies of what you type are not locked or wiped (see the
 [threat model](THREAT_MODEL.md#secrets-in-memory)); for sensitive use, the
 command line is the more careful choice for now. It is not part of the release

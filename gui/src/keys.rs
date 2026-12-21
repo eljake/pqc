@@ -1,0 +1,270 @@
+//! Where keys live and what is in the key folder. No window code here.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use pqc::api::{self, KeyInfo, SecretKeyInfo};
+
+/// How long a new key stays valid: the label, and the text `api::keygen` takes.
+pub const EXPIRY_CHOICES: [(&str, Option<&str>); 4] = [
+    ("Never", None),
+    ("1 year", Some("1y")),
+    ("2 years", Some("2y")),
+    ("5 years", Some("5y")),
+];
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where keys are kept unless the person chooses another folder: the usual
+/// per-user data folder of the system.
+pub fn default_key_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = env_dir("HOME").map(|h| h.join("Library/Application Support"));
+    #[cfg(windows)]
+    let base = env_dir("APPDATA");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = env_dir("XDG_DATA_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".local/share")));
+    #[cfg(not(any(unix, windows)))]
+    let base: Option<PathBuf> = None;
+    base.map_or_else(|| PathBuf::from("pqc-keys"), |b| b.join("pqc").join("keys"))
+}
+
+/// Create the key folder if needed. On Unix a folder made here is limited to
+/// its owner.
+pub fn ensure_dir(dir: &Path) -> std::io::Result<()> {
+    let existed = dir.is_dir();
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    Ok(())
+}
+
+/// One name in the key folder: a `.pub`, a `.sec`, or both.
+pub struct Entry {
+    pub name: String,
+    pub public: Option<PathBuf>,
+    pub secret: Option<PathBuf>,
+    pub info: Option<Result<KeyInfo, String>>,
+    pub secret_info: Option<Result<SecretKeyInfo, String>>,
+}
+
+impl Entry {
+    /// We hold the secret key, so this is one of our own keys.
+    pub fn is_mine(&self) -> bool {
+        self.secret.is_some()
+    }
+}
+
+/// The keys in `dir`, by name. A missing folder is simply empty.
+pub fn scan(dir: &Path) -> Result<Vec<Entry>, String> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let mut by_name: BTreeMap<String, Entry> = BTreeMap::new();
+    for e in rd.flatten() {
+        let path = e.path();
+        let ext = path.extension().and_then(|x| x.to_str());
+        let (Some(stem), Some(ext)) = (path.file_stem().and_then(|s| s.to_str()), ext) else {
+            continue;
+        };
+        if (ext != "pub" && ext != "sec") || !path.is_file() {
+            continue;
+        }
+        let entry = by_name.entry(stem.to_lowercase()).or_insert_with(|| Entry {
+            name: stem.to_string(),
+            public: None,
+            secret: None,
+            info: None,
+            secret_info: None,
+        });
+        if ext == "pub" {
+            entry.info = Some(api::key_info(&path).map_err(|e| e.to_string()));
+            entry.public = Some(path);
+        } else {
+            entry.secret_info = Some(api::secret_key_info(&path).map_err(|e| e.to_string()));
+            entry.secret = Some(path);
+        }
+    }
+    Ok(by_name.into_values().collect())
+}
+
+/// Whether `name` can be used for a new key in `dir`; the message says why not.
+pub fn check_name(dir: &Path, name: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("Give the key a name.".into());
+    }
+    if n.chars().count() > 100 {
+        return Err("That name is too long.".into());
+    }
+    if n.starts_with('.') || n.ends_with(' ') || n.ends_with('.') {
+        return Err("A name cannot start with a dot or end with a dot or space.".into());
+    }
+    if n.chars()
+        .any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c))
+    {
+        return Err(r#"A name cannot contain / \ : * ? " < > | or control characters."#.into());
+    }
+    for ext in ["pub", "sec"] {
+        if dir.join(format!("{n}.{ext}")).exists() {
+            return Err(format!(
+                "There is already a key called “{n}” in this folder."
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pqc::api::{KeyKind, KeygenRequest};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pqc-gui-keys-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn make(dir: &Path, name: &str, kind: KeyKind) -> api::KeygenReport {
+        api::keygen(
+            &KeygenRequest {
+                name: &dir.join(name),
+                kind,
+                passphrase: None,
+                meta: api::MetaInput {
+                    comment: Some(format!("{name}'s key")),
+                    expires: None,
+                },
+            },
+            &mut Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_folder_lists_own_keys_and_other_peoples_public_keys() {
+        let d = scratch("scan");
+        make(&d, "zoe", KeyKind::Hybrid);
+        let bob = make(&d, "Bob", KeyKind::Signing);
+        // a public key somebody sent us, and things that are not keys
+        let carol = make(&scratch("elsewhere"), "carol", KeyKind::Hybrid);
+        fs::copy(&carol.public_key, d.join("carol.pub")).unwrap();
+        fs::write(d.join("notes.txt"), "hi").unwrap();
+        fs::write(d.join("broken.pub"), "garbage").unwrap();
+        fs::create_dir(d.join("dir.pub")).unwrap();
+
+        let entries = scan(&d).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Bob", "broken", "carol", "zoe"]); // sorted ignoring case
+
+        let by = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
+        let zoe = by("zoe");
+        assert!(zoe.is_mine());
+        assert_eq!(
+            zoe.info.as_ref().unwrap().as_ref().unwrap().kind,
+            KeyKind::Hybrid
+        );
+        assert!(
+            !zoe.secret_info
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .encrypted
+        );
+        assert_eq!(
+            zoe.info
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .comment
+                .as_deref(),
+            Some("zoe's key")
+        );
+        assert_eq!(
+            by("Bob")
+                .info
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .fingerprint,
+            bob.fingerprint
+        );
+        let carol = by("carol");
+        assert!(!carol.is_mine() && carol.public.is_some());
+        assert!(by("broken").info.as_ref().unwrap().is_err()); // shown, with its error
+    }
+
+    #[test]
+    fn a_missing_folder_is_empty_and_ensure_dir_makes_it_private() {
+        let d = scratch("missing");
+        let sub = d.join("a/b");
+        assert!(scan(&sub).unwrap().is_empty());
+        ensure_dir(&sub).unwrap();
+        assert!(sub.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            // an existing folder is left as it is
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_dir(&d).unwrap();
+            assert_eq!(
+                fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    #[test]
+    fn names_are_checked() {
+        let d = scratch("names");
+        make(&d, "taken", KeyKind::Hybrid);
+        assert!(check_name(&d, "alice").is_ok());
+        assert!(check_name(&d, "  alice  ").is_ok());
+        assert!(check_name(&d, "work key 2").is_ok());
+        for bad in [
+            "",
+            "   ",
+            ".hidden",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "x?",
+            "trail.",
+            "tab\there",
+        ] {
+            assert!(check_name(&d, bad).is_err(), "{bad:?}");
+        }
+        assert!(check_name(&d, &"x".repeat(101)).is_err());
+        assert!(check_name(&d, "taken").unwrap_err().contains("already"));
+        // either file existing is enough
+        fs::write(d.join("half.sec"), "x").unwrap();
+        assert!(check_name(&d, "half").is_err());
+    }
+
+    #[test]
+    fn the_default_folder_is_a_pqc_keys_folder() {
+        let d = default_key_dir();
+        assert!(d.ends_with("pqc/keys") || d.ends_with("pqc-keys"), "{d:?}");
+    }
+}
