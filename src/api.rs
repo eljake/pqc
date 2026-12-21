@@ -383,6 +383,8 @@ pub struct SignRequest<'a> {
     pub input: Option<PathBuf>,
     /// Where the signature goes; `None` or `-` is stdout.
     pub output: Option<PathBuf>,
+    /// Told how much of the file has been read; can cancel.
+    pub progress: Option<ProgressFn>,
 }
 
 #[derive(Clone, Debug)]
@@ -391,9 +393,14 @@ pub struct SignReport {
 }
 
 /// Write a detached signature of a file.
-pub fn sign(req: &SignRequest) -> Result<SignReport> {
+pub fn sign(req: SignRequest) -> Result<SignReport> {
     let sk = read_secret(req.key, || (req.ask)())?;
-    let mut r = open_in(req.input.as_deref())?;
+    let from = req.input.as_deref().filter(|p| *p != Path::new("-"));
+    let raw = open_in(from)?;
+    let mut r: Box<dyn Read> = match req.progress {
+        Some(cb) => Box::new(Counted::new(raw, from.and_then(file_len), cb)),
+        None => raw,
+    };
     let mut w = open_out(req.output.as_deref(), false)?;
     super::sign(&sk, &mut r, &mut w)?;
     w.finish()?;
@@ -409,6 +416,8 @@ pub struct VerifyRequest<'a> {
     pub signature: &'a Path,
     /// `None` or `-` is stdin.
     pub input: Option<PathBuf>,
+    /// Told how much of the file has been read; can cancel.
+    pub progress: Option<ProgressFn>,
 }
 
 #[derive(Clone, Debug)]
@@ -419,10 +428,15 @@ pub struct VerifyReport {
 
 /// Check a detached signature. A bad one is an `Err` holding `BadSignature`.
 /// The key's expiry date is not enforced: an old signature stays valid.
-pub fn verify(req: &VerifyRequest, notify: &mut dyn Notify) -> Result<VerifyReport> {
+pub fn verify(req: VerifyRequest, notify: &mut dyn Notify) -> Result<VerifyReport> {
     let pk = read_checked(req.key, true, notify)?;
     let sig = read_key_file(req.signature)?;
-    let mut r = open_in(req.input.as_deref())?;
+    let from = req.input.as_deref().filter(|p| *p != Path::new("-"));
+    let raw = open_in(from)?;
+    let mut r: Box<dyn Read> = match req.progress {
+        Some(cb) => Box::new(Counted::new(raw, from.and_then(file_len), cb)),
+        None => raw,
+    };
     super::verify(&pk, &sig, &mut r)?;
     Ok(VerifyReport {
         signer: fingerprint(&pk),

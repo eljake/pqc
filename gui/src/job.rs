@@ -20,6 +20,25 @@ pub enum Op {
     Decrypt(DecryptJob),
     Keygen(KeygenJob),
     Passphrase(PassphraseJob),
+    Sign(SignJob),
+    Verify(VerifyJob),
+}
+
+/// Write a detached signature of a file.
+pub struct SignJob {
+    /// The signing key (`.sec`).
+    pub key: PathBuf,
+    pub input: PathBuf,
+    /// Where the signature goes.
+    pub output: PathBuf,
+}
+
+/// Check a detached signature.
+pub struct VerifyJob {
+    /// The signer's public key (`.pub`).
+    pub key: PathBuf,
+    pub signature: PathBuf,
+    pub input: PathBuf,
 }
 
 /// Change a secret key's passphrase, add one to an unprotected key, or take it off.
@@ -94,6 +113,11 @@ pub enum Summary {
     Decrypted(api::DecryptReport),
     KeyCreated(api::KeygenReport),
     PassphraseChanged(api::ChangePassphraseReport),
+    Signed(api::SignReport),
+    Verified(api::VerifyReport),
+    /// The signature does not match: the file was changed, or the signature
+    /// is not from this key. An answer, not a failure of the program.
+    BadSignature,
 }
 
 pub struct Outcome {
@@ -212,6 +236,31 @@ fn run(
             )
             .map(Summary::Decrypted)
         }
+        Op::Sign(job) => {
+            let unlock = || ask(Purpose::UnlockKey);
+            api::sign(api::SignRequest {
+                key: &job.key,
+                ask: &unlock,
+                input: Some(job.input),
+                output: Some(job.output),
+                progress: Some(progress),
+            })
+            .map(Summary::Signed)
+        }
+        Op::Verify(job) => api::verify(
+            api::VerifyRequest {
+                key: &job.key,
+                signature: &job.signature,
+                input: Some(job.input),
+                progress: Some(progress),
+            },
+            &mut notices,
+        )
+        .map(Summary::Verified)
+        .or_else(|e| match e.downcast_ref::<pqc::BadSignature>() {
+            Some(_) => Ok(Summary::BadSignature),
+            None => Err(e),
+        }),
         Op::Passphrase(job) => {
             // The current passphrase is asked for only if the key has one.
             let old = || ask(Purpose::UnlockKey);
@@ -604,6 +653,110 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    fn signing_key(dir: &Path, name: &str, protect: Option<&str>) -> (PathBuf, PathBuf) {
+        let r = api::keygen(
+            &api::KeygenRequest {
+                name: &dir.join(name),
+                kind: api::KeyKind::Signing,
+                passphrase: protect,
+                meta: Default::default(),
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        (r.public_key, r.secret_key)
+    }
+
+    fn sign_job(key: &Path, input: &Path, output: &Path) -> Op {
+        Op::Sign(SignJob {
+            key: key.to_path_buf(),
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+        })
+    }
+
+    fn verify_job(key: &Path, signature: &Path, input: &Path) -> Op {
+        Op::Verify(VerifyJob {
+            key: key.to_path_buf(),
+            signature: signature.to_path_buf(),
+            input: input.to_path_buf(),
+        })
+    }
+
+    #[test]
+    fn a_file_can_be_signed_and_the_signature_checked() {
+        let d = scratch("sign");
+        let (pubkey, seckey) = signing_key(&d, "s", Some("a good passphrase 1"));
+        let (other_pub, _) = signing_key(&d, "o", None);
+        let doc = d.join("doc.txt");
+        std::fs::write(&doc, vec![b'x'; 3 * 64 * 1024 + 1]).unwrap();
+        let sig = d.join("doc.txt.sig");
+
+        // signing asks for the key's passphrase, and reports progress
+        let h = spawn(sign_job(&seckey, &doc, &sig), || {});
+        let (seen, asked, out) = drive(&h, vec![Some("a good passphrase 1")], |_, _| {});
+        assert_eq!(asked, [Purpose::UnlockKey]);
+        assert!(
+            matches!(out.result, Ok(Summary::Signed(_))),
+            "{:?}",
+            out.result.err()
+        );
+        assert!(!seen.is_empty() && sig.exists());
+
+        // the right key: valid, and it names the signer
+        let h = spawn(verify_job(&pubkey, &sig, &doc), || {});
+        let (_, asked, out) = drive(&h, vec![], |_, _| {});
+        assert!(asked.is_empty());
+        let fp = api::key_info(&pubkey).unwrap().fingerprint;
+        assert!(matches!(out.result, Ok(Summary::Verified(ref v)) if v.signer == fp));
+
+        // another key, or a changed file: a bad signature, which is an answer
+        let h = spawn(verify_job(&other_pub, &sig, &doc), || {});
+        assert!(matches!(
+            drive(&h, vec![], |_, _| {}).2.result,
+            Ok(Summary::BadSignature)
+        ));
+        std::fs::write(&doc, "changed").unwrap();
+        let h = spawn(verify_job(&pubkey, &sig, &doc), || {});
+        assert!(matches!(
+            drive(&h, vec![], |_, _| {}).2.result,
+            Ok(Summary::BadSignature)
+        ));
+
+        // real problems are errors, not bad signatures
+        let h = spawn(verify_job(&pubkey, &sig, &d.join("missing")), || {});
+        let out = drive(&h, vec![], |_, _| {}).2;
+        assert!(out.result.is_err() && !out.cancelled);
+        let h = spawn(verify_job(&pubkey, &d.join("no.sig"), &doc), || {});
+        assert!(drive(&h, vec![], |_, _| {}).2.result.is_err());
+        // an encryption key cannot sign
+        let (_, enc_sec) = keypair(&d);
+        let h = spawn(sign_job(&enc_sec, &doc, &d.join("x.sig")), || {});
+        assert!(drive(&h, vec![], |_, _| {}).2.result.is_err());
+        assert!(!d.join("x.sig").exists());
+    }
+
+    #[test]
+    fn signing_can_be_declined_or_cancelled_and_leaves_nothing() {
+        let d = scratch("sign-cancel");
+        let (_, seckey) = signing_key(&d, "s", Some("a good passphrase 1"));
+        let doc = d.join("doc.txt");
+        std::fs::write(&doc, vec![b'x'; 6 * 64 * 1024]).unwrap();
+        let sig = d.join("doc.txt.sig");
+
+        // declining the passphrase dialog cancels
+        let h = spawn(sign_job(&seckey, &doc, &sig), || {});
+        let out = drive(&h, vec![None], |_, _| {}).2;
+        assert!(out.cancelled && !sig.exists());
+
+        // the cancel button, during the work
+        let h = spawn(sign_job(&seckey, &doc, &sig), || {});
+        let (_, _, out) = drive(&h, vec![Some("a good passphrase 1")], |h, _| h.cancel());
+        assert!(out.cancelled, "{:?}", out.result.err());
+        assert!(!sig.exists());
+        assert_eq!(leftovers(&d), 0);
     }
 
     #[test]

@@ -265,19 +265,21 @@ fn signatures_and_the_signer() {
     let other = keypair(&d, "other", KeyKind::Signing);
     std::fs::write(d.join("doc.txt"), "the document").unwrap();
 
-    api::sign(&api::SignRequest {
+    api::sign(api::SignRequest {
         key: &signer.secret_key,
         ask: &no_prompt,
         input: Some(d.join("doc.txt")),
         output: Some(d.join("doc.sig")),
+        progress: None,
     })
     .unwrap();
     let verify = |key: &Path| {
         api::verify(
-            &api::VerifyRequest {
+            api::VerifyRequest {
                 key,
                 signature: &d.join("doc.sig"),
                 input: Some(d.join("doc.txt")),
+                progress: None,
             },
             &mut Vec::new(),
         )
@@ -352,6 +354,71 @@ fn signatures_and_the_signer() {
         &mut Vec::new(),
     );
     assert!(err.is_err());
+}
+
+#[test]
+fn signing_and_verifying_report_progress_and_can_cancel() {
+    let d = scratch("sign-progress");
+    let signer = keypair(&d, "signer", KeyKind::Signing);
+    let len = 4 * 64 * 1024 + 5;
+    std::fs::write(d.join("big.bin"), vec![9u8; len]).unwrap();
+    let count = |seen: &Rc<std::cell::RefCell<Vec<api::Progress>>>| {
+        let log = seen.clone();
+        let cb: api::ProgressFn = Box::new(move |p| {
+            log.borrow_mut().push(p);
+            ControlFlow::Continue(())
+        });
+        cb
+    };
+    let sign = |progress: Option<api::ProgressFn>, out: &str| {
+        api::sign(api::SignRequest {
+            key: &signer.secret_key,
+            ask: &no_prompt,
+            input: Some(d.join("big.bin")),
+            output: Some(d.join(out)),
+            progress,
+        })
+    };
+
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    sign(Some(count(&seen)), "big.sig").unwrap();
+    let last = *seen.borrow().last().unwrap();
+    assert_eq!((last.done, last.total), (len as u64, Some(len as u64)));
+    assert!(seen.borrow().windows(2).all(|w| w[0].done < w[1].done));
+
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let verify = |progress: Option<api::ProgressFn>| {
+        api::verify(
+            api::VerifyRequest {
+                key: &signer.public_key,
+                signature: &d.join("big.sig"),
+                input: Some(d.join("big.bin")),
+                progress,
+            },
+            &mut Vec::new(),
+        )
+    };
+    assert_eq!(
+        verify(Some(count(&seen))).unwrap().signer,
+        signer.fingerprint
+    );
+    assert_eq!(seen.borrow().last().unwrap().done, len as u64);
+
+    // cancelling is an error a front end can recognise, and signing leaves no file
+    let stop: api::ProgressFn = Box::new(|p| {
+        if p.done > 100_000 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    let err = sign(Some(stop), "never.sig").err().unwrap();
+    assert!(api::is_cancelled(&*err), "{err}");
+    assert!(!d.join("never.sig").exists());
+    let stop: api::ProgressFn = Box::new(|_| ControlFlow::Break(()));
+    let err = verify(Some(stop)).err().unwrap();
+    assert!(api::is_cancelled(&*err), "{err}");
+    assert!(err.downcast_ref::<BadSignature>().is_none());
 }
 
 #[test]

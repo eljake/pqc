@@ -442,13 +442,20 @@ The apps are **not signed or notarized**, so the system warns the first time:
 - **Linux:** `tar xzf`, then run `./pqc-gui`. It needs a desktop with the usual
   file chooser portal (GNOME, KDE and most others have one) for the file dialogs.
 
-A window with four tabs, built with [egui](https://github.com/emilk/egui):
+A window with five tabs, built with [egui](https://github.com/emilk/egui):
 
 - **Encrypt** a file or a folder (choose it, or drop it on the window) to one or
   more public keys, or to a passphrase. Each chosen key shows its fingerprint,
   comment and expiry, so you can check it with its owner before you use it.
   Expired keys and signing keys are refused. An option writes the result as text.
 - **Decrypt** with your secret key or a passphrase.
+- **Sign** writes a detached signature (a small `.sig` file) of a file with one of
+  your signing keys, and **checks** a signature against the signer's public key. A
+  good signature, a bad one and a real error (an unreadable file, a wrong kind of
+  key) look different, and a bad signature is shown in red. Choosing a signer's key
+  shows its fingerprint to compare with its owner. Dropping a file on the Check
+  mode also finds the `.sig` next to it. Large files show progress and can be
+  cancelled.
 - **Keys** lists the keys in your key folder and makes new ones. Your own keys
   (those with a `.sec` file) show their fingerprint, comment, expiry and whether
   the secret key is protected by a passphrase, with a button to encrypt to a key or
@@ -472,15 +479,14 @@ A window with four tabs, built with [egui](https://github.com/emilk/egui):
   button; a cancelled or failed run writes nothing. You are asked before an
   existing file is replaced.
 
-It is a prototype: it cannot yet sign or verify or delete a key, and it has not
-been tested with screen readers. The key folder you choose is remembered between
-runs, in `gui-settings.txt` next to the `keys` folder (one line, safe to edit or
-delete); if that folder is gone at the next start, the default one is shown
-instead, with a note. The passphrase field is a normal toolkit text box,
-whose copies of what you type are not locked or wiped (see the
-[threat model](THREAT_MODEL.md#secrets-in-memory)); for sensitive use, the
-command line is the more careful choice for now. It is not part of the release
-builds yet.
+It is a prototype: it cannot yet sign while encrypting, require a signature when
+decrypting, or delete a key, and it has not been tested with screen readers. The
+key folder you choose is remembered between runs, in `gui-settings.txt` next to the
+`keys` folder (one line, safe to edit or delete); if that folder is gone at the
+next start, the default one is shown instead, with a note. The passphrase field is
+a normal toolkit text box, whose copies of what you type are not locked or wiped
+(see the [threat model](THREAT_MODEL.md#secrets-in-memory)); for sensitive use, the
+command line is the more careful choice for now.
 
 ## Using the library
 

@@ -11,7 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::job::{
     self, AskRequest, DecryptJob, EncryptJob, Event, Handle, KeygenJob, Op, Outcome, PassphraseJob,
-    Purpose, Summary, Target,
+    Purpose, SignJob, Summary, Target, VerifyJob,
 };
 use crate::keys::{self, EXPIRY_CHOICES, Entry};
 use crate::settings;
@@ -24,6 +24,7 @@ const AMBER: Color32 = Color32::from_rgb(200, 150, 40);
 enum Tab {
     Encrypt,
     Decrypt,
+    Sign,
     Keys,
     Help,
 }
@@ -38,6 +39,26 @@ enum EncryptMode {
 enum DecryptMode {
     Key,
     Passphrase,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SignMode {
+    #[default]
+    Sign,
+    Check,
+}
+
+/// What the Sign tab holds: the two halves keep their own choices, so
+/// switching between them loses nothing.
+#[derive(Default)]
+struct SignForm {
+    mode: SignMode,
+    sign_input: Option<PathBuf>,
+    sign_key: Option<PathBuf>,
+    sign_output: PathField,
+    check_input: Option<PathBuf>,
+    check_signature: Option<PathBuf>,
+    check_key: Option<PathBuf>,
 }
 
 /// A text field for a path, which is also filled in by the file dialog and by
@@ -186,9 +207,12 @@ pub struct App {
     tab: Tab,
     enc: EncryptForm,
     dec: DecryptForm,
+    sign: SignForm,
     keys: KeysState,
     /// What each chosen public key says about itself.
     keyinfo: HashMap<PathBuf, Result<api::KeyInfo, String>>,
+    /// What each chosen secret key is (read from its first bytes, no passphrase).
+    secretinfo: HashMap<PathBuf, Result<api::SecretKeyInfo, String>>,
     phase: Phase,
     ask: Option<AskDialog>,
     /// A job waiting for the person to agree to replace an existing file.
@@ -214,8 +238,10 @@ impl Default for App {
                 key: None,
                 output: PathField::default(),
             },
+            sign: SignForm::default(),
             keys: KeysState::new(),
             keyinfo: HashMap::new(),
+            secretinfo: HashMap::new(),
             phase: Phase::Idle,
             ask: None,
             confirm: None,
@@ -252,6 +278,13 @@ fn encrypted_name(input: &Path, armor: bool) -> PathBuf {
     PathBuf::from(n)
 }
 
+/// `report.pdf` -> `report.pdf.sig`.
+fn signature_name(input: &Path) -> PathBuf {
+    let mut n = input.as_os_str().to_owned();
+    n.push(".sig");
+    PathBuf::from(n)
+}
+
 /// `report.pdf.enc` -> `report.pdf`; anything else gets `.decrypted`.
 fn decrypted_name(input: &Path) -> PathBuf {
     match input.extension().and_then(|e| e.to_str()) {
@@ -285,6 +318,20 @@ impl App {
     fn set_decrypt_input(&mut self, p: PathBuf) {
         self.dec.output.suggest(decrypted_name(&p));
         self.dec.input = Some(p);
+    }
+
+    fn set_sign_input(&mut self, p: PathBuf) {
+        self.sign.sign_output.suggest(signature_name(&p));
+        self.sign.sign_input = Some(p);
+    }
+
+    /// The signature that usually goes with a file is picked up if it is there.
+    fn set_check_input(&mut self, p: PathBuf) {
+        let sig = signature_name(&p);
+        if sig.is_file() {
+            self.sign.check_signature = Some(sig);
+        }
+        self.sign.check_input = Some(p);
     }
 
     /// Take what the worker has said since the last frame.
@@ -338,6 +385,14 @@ impl App {
         match (dropped, self.tab) {
             (Some(p), Tab::Encrypt) => self.set_encrypt_input(p),
             (Some(p), Tab::Decrypt) => self.set_decrypt_input(p),
+            (Some(p), Tab::Sign) => match self.sign.mode {
+                SignMode::Sign => self.set_sign_input(p),
+                // a dropped .sig is the signature, anything else the file
+                SignMode::Check if p.extension().is_some_and(|e| e == "sig") => {
+                    self.sign.check_signature = Some(p);
+                }
+                SignMode::Check => self.set_check_input(p),
+            },
             (_, Tab::Keys | Tab::Help) | (None, _) => {}
         }
     }
@@ -561,6 +616,243 @@ impl App {
         Ok(())
     }
 
+    // ---------- sign and check ----------
+
+    /// The keys in the key folder that can be offered for signing (our own
+    /// signing keys) or for checking (any signing public key).
+    fn signing_keys(&self, secret: bool) -> Vec<(String, PathBuf)> {
+        self.keys
+            .entries
+            .iter()
+            .filter_map(|e| {
+                if secret {
+                    let p = e.secret.as_ref()?;
+                    matches!(&e.secret_info, Some(Ok(s)) if s.kind == KeyKind::Signing)
+                        .then(|| (e.name.clone(), p.clone()))
+                } else {
+                    let p = e.public.as_ref()?;
+                    matches!(&e.info, Some(Ok(i)) if i.kind == KeyKind::Signing).then(|| {
+                        let who = if e.is_mine() { " (yours)" } else { "" };
+                        (format!("{}{who}", e.name), p.clone())
+                    })
+                }
+            })
+            .collect()
+    }
+
+    fn secret_info(&mut self, p: &Path) -> &Result<api::SecretKeyInfo, String> {
+        self.secretinfo
+            .entry(p.to_path_buf())
+            .or_insert_with(|| api::secret_key_info(p).map_err(|e| e.to_string()))
+    }
+
+    fn public_info(&mut self, p: &Path) -> &Result<api::KeyInfo, String> {
+        self.keyinfo
+            .entry(p.to_path_buf())
+            .or_insert_with(|| api::key_info(p).map_err(|e| e.to_string()))
+    }
+
+    fn sign_form(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.sign.mode, SignMode::Sign, "Sign a file");
+            ui.radio_value(&mut self.sign.mode, SignMode::Check, "Check a signature");
+        });
+        ui.add_space(6.0);
+        match self.sign.mode {
+            SignMode::Sign => self.sign_side(ui),
+            SignMode::Check => self.check_side(ui),
+        }
+    }
+
+    fn sign_side(&mut self, ui: &mut egui::Ui) {
+        ui.weak(
+            "A signature shows that a file came from you and has not been changed. It does \
+             not hide what is in the file.",
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("File to sign").strong());
+        drop_zone(ui, |ui| {
+            ui.horizontal(|ui| {
+                match &self.sign.sign_input {
+                    Some(p) => ui.monospace(p.display().to_string()),
+                    None => ui.weak("Drop a file here, or choose one"),
+                };
+                if ui.button("Choose…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file()
+                {
+                    self.set_sign_input(p);
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        ui.label(RichText::new("Sign with").strong());
+        let options = self.signing_keys(true);
+        let dialog = self.key_dialog().add_filter("Secret key", &["sec"]);
+        key_picker(
+            ui,
+            "sign_key",
+            &mut self.sign.sign_key,
+            &options,
+            dialog,
+            "Choose your signing key",
+        );
+        match self.sign.sign_key.clone() {
+            Some(p) => match self.secret_info(&p).clone() {
+                Err(e) => {
+                    ui.colored_label(RED, e);
+                }
+                Ok(i) if i.kind != KeyKind::Signing => {
+                    ui.colored_label(
+                        RED,
+                        "That is an encryption key. A signature needs a signing key: make one \
+                         on the Keys tab.",
+                    );
+                }
+                Ok(i) if i.encrypted => {
+                    ui.weak("You will be asked for its passphrase.");
+                }
+                Ok(_) => {}
+            },
+            None if options.is_empty() => {
+                ui.weak("You have no signing key yet. Make one on the Keys tab (type: Signing).");
+            }
+            None => {}
+        }
+        ui.add_space(8.0);
+
+        ui.label(RichText::new("Save the signature as").strong());
+        path_field(
+            ui,
+            &mut self.sign.sign_output,
+            "Where to save the signature (.sig)",
+        );
+        ui.weak("Send the signature together with the file.");
+        ui.add_space(8.0);
+    }
+
+    fn check_side(&mut self, ui: &mut egui::Ui) {
+        ui.weak(
+            "Checks that a file is exactly what the owner of a signing key signed. Nothing is \
+             changed or written.",
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("File to check").strong());
+        drop_zone(ui, |ui| {
+            ui.horizontal(|ui| {
+                match &self.sign.check_input {
+                    Some(p) => ui.monospace(p.display().to_string()),
+                    None => ui.weak("Drop the file here (or its .sig), or choose one"),
+                };
+                if ui.button("Choose…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file()
+                {
+                    self.set_check_input(p);
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        ui.label(RichText::new("Signature").strong());
+        ui.horizontal(|ui| {
+            match &self.sign.check_signature {
+                Some(p) => ui.monospace(p.display().to_string()),
+                None => ui.weak("Choose the signature file (.sig)"),
+            };
+            if ui.button("Choose…").clicked()
+                && let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Signature", &["sig"])
+                    .add_filter("Any file", &["*"])
+                    .pick_file()
+            {
+                self.sign.check_signature = Some(p);
+            }
+        });
+        ui.add_space(8.0);
+
+        ui.label(RichText::new("Signed by").strong());
+        let options = self.signing_keys(false);
+        let dialog = self.key_dialog().add_filter("Public key", &["pub"]);
+        key_picker(
+            ui,
+            "check_key",
+            &mut self.sign.check_key,
+            &options,
+            dialog,
+            "Choose the signer's public key",
+        );
+        match self.sign.check_key.clone() {
+            Some(p) => match self.public_info(&p).clone() {
+                Err(e) => {
+                    ui.colored_label(RED, e);
+                }
+                Ok(i) if i.kind != KeyKind::Signing => {
+                    ui.colored_label(
+                        RED,
+                        "That is an encryption key. Signatures are checked with the signer's \
+                         signing public key.",
+                    );
+                }
+                Ok(i) => {
+                    ui.monospace(fingerprint_lines(&i.fingerprint));
+                    if let Some(c) = &i.comment {
+                        ui.label(c);
+                    }
+                    ui.weak(
+                        "A good signature only shows that this key signed the file. To know it \
+                         is the person you think, compare this fingerprint with theirs (by \
+                         phone or in person).",
+                    );
+                }
+            },
+            None if options.is_empty() => {
+                ui.weak(
+                    "No signing public key in your key folder yet. Choose a file, or add the \
+                     signer's key on the Keys tab.",
+                );
+            }
+            None => {}
+        }
+        ui.add_space(8.0);
+    }
+
+    fn sign_ready(&self) -> Result<(), &'static str> {
+        let s = &self.sign;
+        if s.sign_input.is_none() {
+            return Err("Choose the file to sign.");
+        }
+        let Some(key) = &s.sign_key else {
+            return Err("Choose your signing key.");
+        };
+        match self.secretinfo.get(key) {
+            Some(Ok(i)) if i.kind == KeyKind::Signing => {}
+            Some(_) => return Err("Choose a signing key."),
+            None => return Err("Choose your signing key."),
+        }
+        if s.sign_output.path().is_none() {
+            return Err("Choose where to save the signature.");
+        }
+        Ok(())
+    }
+
+    fn check_ready(&self) -> Result<(), &'static str> {
+        let s = &self.sign;
+        if s.check_input.is_none() {
+            return Err("Choose the file to check.");
+        }
+        if s.check_signature.is_none() {
+            return Err("Choose the signature file.");
+        }
+        let Some(key) = &s.check_key else {
+            return Err("Choose the signer's public key.");
+        };
+        match self.keyinfo.get(key) {
+            Some(Ok(i)) if i.kind == KeyKind::Signing => Ok(()),
+            Some(_) => Err("Choose a signing public key."),
+            None => Err("Choose the signer's public key."),
+        }
+    }
+
     /// A file dialog that opens in the key folder, if there is one.
     fn key_dialog(&self) -> rfd::FileDialog {
         let d = rfd::FileDialog::new();
@@ -775,6 +1067,10 @@ impl App {
         let (ready, label) = match self.tab {
             Tab::Encrypt => (self.encrypt_ready(), "Encrypt"),
             Tab::Decrypt => (self.decrypt_ready(), "Decrypt"),
+            Tab::Sign => match self.sign.mode {
+                SignMode::Sign => (self.sign_ready(), "Sign"),
+                SignMode::Check => (self.check_ready(), "Check signature"),
+            },
             Tab::Keys | Tab::Help => return,
         };
         ui.horizontal(|ui| {
@@ -791,6 +1087,38 @@ impl App {
     fn begin(&mut self, ctx: &egui::Context) {
         match self.tab {
             Tab::Keys | Tab::Help => {}
+            Tab::Sign => match self.sign.mode {
+                SignMode::Sign => {
+                    let (Some(input), Some(key), Some(output)) = (
+                        self.sign.sign_input.clone(),
+                        self.sign.sign_key.clone(),
+                        self.sign.sign_output.path(),
+                    ) else {
+                        return;
+                    };
+                    let op = Op::Sign(SignJob {
+                        key,
+                        input,
+                        output: output.clone(),
+                    });
+                    self.start(ctx, op, output, "Signing");
+                }
+                SignMode::Check => {
+                    let (Some(input), Some(signature), Some(key)) = (
+                        self.sign.check_input.clone(),
+                        self.sign.check_signature.clone(),
+                        self.sign.check_key.clone(),
+                    ) else {
+                        return;
+                    };
+                    let op = Op::Verify(VerifyJob {
+                        key,
+                        signature,
+                        input,
+                    });
+                    self.launch(ctx, op, "Checking signature");
+                }
+            },
             Tab::Encrypt => {
                 let (Some(input), Some(output)) = (self.enc.input.clone(), self.enc.output.path())
                 else {
@@ -898,6 +1226,45 @@ impl App {
                             format!("Key “{name}” created. It is listed above."),
                         );
                     }
+                    Ok(Summary::Signed(r)) => {
+                        let at = r.output.as_deref().map(|p| p.display().to_string());
+                        ui.colored_label(
+                            GREEN,
+                            format!("Signature saved: {}", at.unwrap_or_default()),
+                        );
+                        ui.weak(
+                            "Send it together with the file. The other person checks it with the \
+                             public key (.pub) of your signing key, and should compare its \
+                             fingerprint with you first.",
+                        );
+                    }
+                    Ok(Summary::Verified(r)) => {
+                        ui.colored_label(
+                            GREEN,
+                            "Good signature: the file is exactly as the key's owner signed it.",
+                        );
+                        ui.monospace(fingerprint_lines(&r.signer));
+                        let known =
+                            self.keys.entries.iter().find(
+                                |e| matches!(&e.info, Some(Ok(i)) if i.fingerprint == r.signer),
+                            );
+                        match known {
+                            Some(e) => ui
+                                .label(format!("That is the key “{}” in your key folder.", e.name)),
+                            None => ui.weak("That key is not in your key folder."),
+                        };
+                        ui.weak("This shows who holds that key, not who they are: compare the fingerprint with its owner.");
+                    }
+                    Ok(Summary::BadSignature) => {
+                        ui.colored_label(
+                            RED,
+                            RichText::new("BAD SIGNATURE. Do not trust this file.").strong(),
+                        );
+                        ui.weak(
+                            "The file was changed after it was signed, or this signature was made \
+                             by a different key, or it belongs to another file.",
+                        );
+                    }
                     Ok(Summary::Decrypted(r)) => {
                         let at = r.output.as_deref().map(|p| p.display().to_string());
                         ui.colored_label(
@@ -916,6 +1283,9 @@ impl App {
                             ui.monospace(fingerprint_lines(fp));
                             ui.weak("Nobody has checked who that is: compare it with the sender's fingerprint.");
                         }
+                    }
+                    Err(_) if outcome.cancelled && *what == "Checking signature" => {
+                        ui.colored_label(AMBER, "Checking cancelled. No result.");
                     }
                     Err(_) if outcome.cancelled => {
                         ui.colored_label(AMBER, format!("{what} cancelled. Nothing was written."));
@@ -1117,6 +1487,47 @@ impl App {
             let _ = d.req.reply.send(None);
         }
     }
+}
+
+/// A key chosen from a list of the keys in the key folder, or from any file.
+fn key_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    chosen: &mut Option<PathBuf>,
+    options: &[(String, PathBuf)],
+    dialog: rfd::FileDialog,
+    hint: &str,
+) {
+    ui.horizontal(|ui| {
+        let shown = match chosen.as_ref() {
+            Some(p) => options
+                .iter()
+                .find(|(_, q)| q == p)
+                .map_or_else(|| file_name(p), |(name, _)| name.clone()),
+            None => hint.to_string(),
+        };
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(shown)
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for (name, p) in options {
+                    if ui
+                        .selectable_label(chosen.as_ref() == Some(p), name)
+                        .clicked()
+                    {
+                        *chosen = Some(p.clone());
+                    }
+                }
+                if options.is_empty() {
+                    ui.weak("None in your key folder");
+                }
+            });
+        if ui.button("Other file…").clicked()
+            && let Some(p) = dialog.pick_file()
+        {
+            *chosen = Some(p);
+        }
+    });
 }
 
 /// A fingerprint on two lines of four groups: it fits any window width, and is
@@ -1341,6 +1752,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Encrypt, "Encrypt");
                     ui.selectable_value(&mut self.tab, Tab::Decrypt, "Decrypt");
+                    ui.selectable_value(&mut self.tab, Tab::Sign, "Sign");
                     ui.selectable_value(&mut self.tab, Tab::Keys, "Keys");
                     ui.selectable_value(&mut self.tab, Tab::Help, "Help");
                 });
@@ -1353,6 +1765,7 @@ impl eframe::App for App {
                         match self.tab {
                             Tab::Encrypt => self.encrypt_form(ui),
                             Tab::Decrypt => self.decrypt_form(ui),
+                            Tab::Sign => self.sign_form(ui),
                             Tab::Keys => self.keys_tab(ui),
                             Tab::Help => crate::help::show(ui, &self.keys.dir),
                         }
@@ -1369,6 +1782,20 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signature_is_named_after_its_file() {
+        assert_eq!(
+            signature_name(Path::new("/a/report.pdf")),
+            Path::new("/a/report.pdf.sig")
+        );
+        assert_eq!(signature_name(Path::new("x")), Path::new("x.sig"));
+        // two files that differ only in extension get two signatures
+        assert_ne!(
+            signature_name(Path::new("a.txt")),
+            signature_name(Path::new("a.md"))
+        );
+    }
 
     #[test]
     fn names_are_suggested_and_sizes_are_readable() {

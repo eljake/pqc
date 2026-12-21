@@ -59,7 +59,8 @@ Thanks to Alex for suggesting this.
 - [ ] Desktop GUI as a separate binary (`egui`/`eframe` preferred): prototype in `gui/`
   - [x] Encrypt and decrypt with file pickers, drag and drop and a passphrase dialog
   - [x] A help page in the window
-  - [ ] Sign and verify
+  - [x] Sign a file and check a signature
+  - [ ] Sign while encrypting, and require a signature when decrypting
   - [x] Key generation and a key list (with fingerprints, expiry and passphrase status)
   - [x] Add a public key someone sent you to the key folder
   - [x] Add, change or remove a key's passphrase

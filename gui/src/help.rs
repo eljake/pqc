@@ -51,6 +51,22 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        title: "Signing and checking",
+        body: &[
+            "A signature shows that a file came from you and has not been changed since. It does \
+             not hide the file: to keep it secret, encrypt it as well.",
+            "- To sign: on the Sign tab choose the file and your signing key (make one on the Keys \
+             tab with the type Signing). The signature is saved as a small .sig file. Send it \
+             together with the file.",
+            "- To check: choose the file, its .sig file and the signer's public key. You get a \
+             clear answer: a good signature, or BAD SIGNATURE, which means the file was changed \
+             or the signature is from another key. Do not trust a file with a bad signature.",
+            "A good signature only proves that the holder of that key signed the file. To know \
+             who that is, compare the key's fingerprint with its owner over a different channel, \
+             as with encryption keys.",
+        ],
+    },
+    Section {
         title: "Keys and fingerprints",
         body: &[
             "Your keys are kept in {key_dir}. The Keys tab lists them. When someone sends you \
@@ -95,8 +111,9 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "What this prototype cannot do yet",
         body: &[
-            "- Sign files, check signatures, delete a key, or securely erase the original after \
-             encrypting. The command-line program pqc does all of these.",
+            "- Sign a file while encrypting it, require a signature when decrypting, delete a key, \
+             or securely erase the original after encrypting. The command-line program pqc does \
+             all of these.",
             "The passphrase box is an ordinary text field: the toolkit may keep copies of what you \
              type in memory. For the most sensitive work, prefer the command-line program. It \
              has also not been tested with screen readers.",

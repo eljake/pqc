@@ -553,11 +553,12 @@ fn dispatch(cmd: Cmd) -> Result<Json> {
         Cmd::Sign { key, input, output } => {
             json_needs_output(output.as_deref())?;
             let ask = || passphrase(false);
-            let r = api::sign(&api::SignRequest {
+            let r = api::sign(api::SignRequest {
                 key: &key,
                 ask: &ask,
                 input,
                 output,
+                progress: None,
             })?;
             Ok(Json::new("sign").opt_path("signature", r.output.as_deref()))
         }
@@ -567,10 +568,11 @@ fn dispatch(cmd: Cmd) -> Result<Json> {
             input,
         } => {
             let r = api::verify(
-                &api::VerifyRequest {
+                api::VerifyRequest {
                     key: &key,
                     signature: &signature,
                     input,
+                    progress: None,
                 },
                 &mut Printer,
             )?;
