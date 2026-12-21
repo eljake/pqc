@@ -264,21 +264,23 @@ impl App {
 
     fn encrypt_form(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("What to encrypt").strong());
-        ui.horizontal(|ui| {
-            match &self.enc.input {
-                Some(p) => ui.monospace(p.display().to_string()),
-                None => ui.weak("Drop a file or folder here, or choose one"),
-            };
-            if ui.button("File…").clicked()
-                && let Some(p) = rfd::FileDialog::new().pick_file()
-            {
-                self.set_encrypt_input(p);
-            }
-            if ui.button("Folder…").clicked()
-                && let Some(p) = rfd::FileDialog::new().pick_folder()
-            {
-                self.set_encrypt_input(p);
-            }
+        drop_zone(ui, |ui| {
+            ui.horizontal(|ui| {
+                match &self.enc.input {
+                    Some(p) => ui.monospace(p.display().to_string()),
+                    None => ui.weak("Drop a file or folder here, or choose one"),
+                };
+                if ui.button("File…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file()
+                {
+                    self.set_encrypt_input(p);
+                }
+                if ui.button("Folder…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.set_encrypt_input(p);
+                }
+            });
         });
         ui.add_space(8.0);
 
@@ -306,7 +308,7 @@ impl App {
         {
             self.enc.output.suggest(encrypted_name(&p, self.enc.armor));
         }
-        path_field(ui, &mut self.enc.output, false);
+        path_field(ui, &mut self.enc.output, "Where to save the encrypted file");
         ui.add_space(8.0);
     }
 
@@ -391,16 +393,18 @@ impl App {
 
     fn decrypt_form(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("File to decrypt").strong());
-        ui.horizontal(|ui| {
-            match &self.dec.input {
-                Some(p) => ui.monospace(p.display().to_string()),
-                None => ui.weak("Drop an encrypted file here, or choose one"),
-            };
-            if ui.button("Choose…").clicked()
-                && let Some(p) = rfd::FileDialog::new().pick_file()
-            {
-                self.set_decrypt_input(p);
-            }
+        drop_zone(ui, |ui| {
+            ui.horizontal(|ui| {
+                match &self.dec.input {
+                    Some(p) => ui.monospace(p.display().to_string()),
+                    None => ui.weak("Drop an encrypted file here, or choose one"),
+                };
+                if ui.button("Choose…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_file()
+                {
+                    self.set_decrypt_input(p);
+                }
+            });
         });
         ui.add_space(8.0);
 
@@ -432,7 +436,11 @@ impl App {
         ui.add_space(8.0);
 
         ui.label(RichText::new("Save as").strong());
-        path_field(ui, &mut self.dec.output, true);
+        path_field(
+            ui,
+            &mut self.dec.output,
+            "Where to save the decrypted file or folder",
+        );
         ui.weak("For an encrypted folder this is the new folder to unpack it into.");
         ui.add_space(8.0);
     }
@@ -717,11 +725,53 @@ impl App {
     }
 }
 
-/// A path text box with a "Browse…" button (a save dialog, or for decrypting
-/// possibly a folder name, so a save dialog works for both).
-fn path_field(ui: &mut egui::Ui, field: &mut PathField, _decrypting: bool) {
+/// A framed area for choosing an input: a dashed outline that lights up while
+/// a file is dragged over the window, so it is clear that dropping works.
+fn drop_zone<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    let accent = ui.visuals().selection.bg_fill;
+    let (stroke_color, fill) = if hovering {
+        (accent, accent.gamma_multiply(0.3))
+    } else {
+        (
+            ui.visuals().text_color().gamma_multiply(0.35),
+            Color32::TRANSPARENT,
+        )
+    };
+    let framed = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        });
+    let r = framed.response.rect;
+    let outline = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ];
+    let width = if hovering { 2.0 } else { 1.0 };
+    ui.painter().extend(egui::Shape::dashed_line(
+        &outline,
+        egui::Stroke::new(width, stroke_color),
+        6.0,
+        4.0,
+    ));
+    framed.inner
+}
+
+/// A path text box with a "Browse…" button.
+fn path_field(ui: &mut egui::Ui, field: &mut PathField, hint: &str) {
     ui.horizontal(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut field.text).desired_width(360.0));
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut field.text)
+                .hint_text(hint)
+                .desired_width(360.0),
+        );
         if r.changed() {
             field.touched = true;
         }
@@ -731,6 +781,15 @@ fn path_field(ui: &mut egui::Ui, field: &mut PathField, _decrypting: bool) {
             field.text = p.display().to_string();
             field.touched = true;
         }
+    });
+}
+
+/// The toolkit's default theme draws unselected radio buttons and checkboxes
+/// as pale circles on a pale background; give controls a visible outline.
+pub fn style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        let outline = style.visuals.text_color().gamma_multiply(0.45);
+        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, outline);
     });
 }
 
