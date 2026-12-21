@@ -456,7 +456,7 @@ impl App {
         drop_zone(ui, |ui| {
             ui.horizontal(|ui| {
                 match &self.enc.input {
-                    Some(p) => ui.monospace(p.display().to_string()),
+                    Some(p) => path_label(ui, p, 260.0),
                     None => ui.weak("Drop a file or folder here, or choose one"),
                 };
                 if ui.button("File…").clicked()
@@ -623,7 +623,7 @@ impl App {
         drop_zone(ui, |ui| {
             ui.horizontal(|ui| {
                 match &self.dec.input {
-                    Some(p) => ui.monospace(p.display().to_string()),
+                    Some(p) => path_label(ui, p, 150.0),
                     None => ui.weak("Drop an encrypted file here, or choose one"),
                 };
                 if ui.button("Choose…").clicked()
@@ -644,7 +644,7 @@ impl App {
             DecryptMode::Key => {
                 ui.horizontal(|ui| {
                     match &self.dec.key {
-                        Some(p) => ui.monospace(p.display().to_string()),
+                        Some(p) => path_label(ui, p, 150.0),
                         None => ui.weak("Choose your secret key (.sec)"),
                     };
                     if ui.button("Choose…").clicked()
@@ -869,7 +869,7 @@ impl App {
         drop_zone(ui, |ui| {
             ui.horizontal(|ui| {
                 match &self.sign.sign_input {
-                    Some(p) => ui.monospace(p.display().to_string()),
+                    Some(p) => path_label(ui, p, 150.0),
                     None => ui.weak("Drop a file here, or choose one"),
                 };
                 if ui.button("Choose…").clicked()
@@ -915,7 +915,7 @@ impl App {
         drop_zone(ui, |ui| {
             ui.horizontal(|ui| {
                 match &self.sign.check_input {
-                    Some(p) => ui.monospace(p.display().to_string()),
+                    Some(p) => path_label(ui, p, 150.0),
                     None => ui.weak("Drop the file here (or its .sig), or choose one"),
                 };
                 if ui.button("Choose…").clicked()
@@ -930,7 +930,7 @@ impl App {
         ui.label(RichText::new("Signature").strong());
         ui.horizontal(|ui| {
             match &self.sign.check_signature {
-                Some(p) => ui.monospace(p.display().to_string()),
+                Some(p) => path_label(ui, p, 150.0),
                 None => ui.weak("Choose the signature file (.sig)"),
             };
             if ui.button("Choose…").clicked()
@@ -1016,7 +1016,7 @@ impl App {
 
     fn keys_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Key folder").strong());
-        ui.monospace(self.keys.dir.display().to_string());
+        path_label(ui, &self.keys.dir, 0.0);
         ui.horizontal(|ui| {
             if ui.button("Change…").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_folder()
@@ -1747,7 +1747,11 @@ impl App {
                 None
             };
             match problem {
-                Some(p) => d.error = Some(p),
+                Some(p) => {
+                    d.error = Some(p);
+                    // back to the first box, so the person can type again at once
+                    d.just_opened = true;
+                }
                 None => {
                     let pass = d.first.to_secret_string();
                     let d = self.ask.take().expect("dialog is open");
@@ -1926,6 +1930,44 @@ fn key_card(ui: &mut egui::Ui, e: &Entry, action: &mut Option<KeyAction>) {
             );
         }
     });
+}
+
+/// `text` cut to at most `max` characters by replacing the middle with "…", so
+/// that both the start (where it is) and the end (the file's name) stay visible.
+fn shorten_middle(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 8 {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let tail = keep * 2 / 3;
+    let head = keep - tail;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+/// A path in the monospace font that never grows wider than the space left in
+/// this row (less `reserve` points for what follows it, such as buttons). A
+/// long path is shortened in the middle; hover for the whole path.
+fn path_label(ui: &mut egui::Ui, path: &Path, reserve: f32) -> egui::Response {
+    let full = path.display().to_string();
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let one = ui
+        .painter()
+        .layout_no_wrap("M".into(), font, Color32::WHITE)
+        .size()
+        .x
+        .max(1.0);
+    let room = ((ui.available_width() - reserve).max(0.0) / one) as usize;
+    let shown = shorten_middle(&full, room);
+    let r = ui.monospace(&shown);
+    if shown != full {
+        r.on_hover_text(full)
+    } else {
+        r
+    }
 }
 
 /// A framed area for choosing an input: a dashed outline that lights up while
@@ -2242,6 +2284,53 @@ mod tests {
             problems.is_empty(),
             "widgets with no name:\n{}",
             problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn long_paths_are_cut_in_the_middle_and_keep_the_file_name() {
+        let p = "/Users/someone/Downloads/Statement of Work - Managed Certificate PBU.pdf";
+        let s = shorten_middle(p, 40);
+        assert_eq!(s.chars().count(), 40);
+        assert!(s.starts_with("/Users/some") && s.ends_with("Certificate PBU.pdf"));
+        assert!(s.contains('…'));
+        assert_eq!(shorten_middle(p, 500), p);
+        assert_eq!(shorten_middle("short", 3), "short");
+        assert_eq!(
+            shorten_middle("åäö/ñandú/日本語/ファイル.txt", 12)
+                .chars()
+                .count(),
+            12
+        );
+    }
+
+    #[test]
+    fn a_long_path_does_not_widen_its_row() {
+        let mut app = App::default();
+        app.enc.input = Some(PathBuf::from(
+            "/a/".to_string() + &"very-long-name/".repeat(30) + "file.pdf",
+        ));
+        let ctx = egui::Context::default();
+        let mut widest = 0.0f32;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(660.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.encrypt_form(ui);
+                    widest = widest.max(ui.min_rect().width());
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            widest <= 660.0,
+            "the form is {widest} points wide in a 660 point window"
         );
     }
 
