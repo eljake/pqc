@@ -472,9 +472,11 @@ A window with four tabs, built with [egui](https://github.com/emilk/egui):
   button; a cancelled or failed run writes nothing. You are asked before an
   existing file is replaced.
 
-It is a prototype: it cannot yet sign or verify, change or remove a key's
-passphrase, or delete a key, and it has not been tested with screen readers. It
-does not remember the key folder you chose between runs. The passphrase field is a normal toolkit text box,
+It is a prototype: it cannot yet sign or verify or delete a key, and it has not
+been tested with screen readers. The key folder you choose is remembered between
+runs, in `gui-settings.txt` next to the `keys` folder (one line, safe to edit or
+delete); if that folder is gone at the next start, the default one is shown
+instead, with a note. The passphrase field is a normal toolkit text box,
 whose copies of what you type are not locked or wiped (see the
 [threat model](THREAT_MODEL.md#secrets-in-memory)); for sensitive use, the
 command line is the more careful choice for now. It is not part of the release

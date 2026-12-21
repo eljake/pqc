@@ -20,9 +20,8 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Where keys are kept unless the person chooses another folder: the usual
-/// per-user data folder of the system.
-pub fn default_key_dir() -> PathBuf {
+/// The per-user data folder of the system, with `pqc` in it.
+pub fn data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     let base = env_dir("HOME").map(|h| h.join("Library/Application Support"));
     #[cfg(windows)]
@@ -31,7 +30,12 @@ pub fn default_key_dir() -> PathBuf {
     let base = env_dir("XDG_DATA_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".local/share")));
     #[cfg(not(any(unix, windows)))]
     let base: Option<PathBuf> = None;
-    base.map_or_else(|| PathBuf::from("pqc-keys"), |b| b.join("pqc").join("keys"))
+    base.map(|b| b.join("pqc"))
+}
+
+/// Where keys are kept unless the person chooses another folder.
+pub fn default_key_dir() -> PathBuf {
+    data_dir().map_or_else(|| PathBuf::from("pqc-keys"), |d| d.join("keys"))
 }
 
 /// Create the key folder if needed. On Unix a folder made here is limited to

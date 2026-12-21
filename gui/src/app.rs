@@ -14,6 +14,7 @@ use crate::job::{
     Purpose, Summary, Target,
 };
 use crate::keys::{self, EXPIRY_CHOICES, Entry};
+use crate::settings;
 
 const GREEN: Color32 = Color32::from_rgb(70, 160, 90);
 const RED: Color32 = Color32::from_rgb(210, 70, 70);
@@ -113,12 +114,19 @@ struct KeysState {
     expiry: usize,
     /// How the last "Add a public key" went (Ok is shown green, Err red).
     added: Option<Result<String, String>>,
+    /// Something to tell about the key folder setting (shown in amber).
+    folder_note: Option<String>,
 }
 
 impl KeysState {
     fn new() -> Self {
+        let saved = settings::settings_path()
+            .map(|p| settings::load(&p))
+            .and_then(|s| s.key_folder);
+        let (dir, folder_note) = settings::startup_folder(saved, keys::default_key_dir());
         KeysState {
-            dir: keys::default_key_dir(),
+            dir,
+            folder_note,
             added: None,
             entries: Vec::new(),
             scan_error: None,
@@ -129,6 +137,23 @@ impl KeysState {
             comment: String::new(),
             expiry: 0,
         }
+    }
+
+    /// Use `dir` from now on, and remember it for the next run (the default
+    /// folder is remembered by forgetting the setting).
+    fn choose_folder(&mut self, dir: PathBuf) {
+        self.dir = dir;
+        self.needs_scan = true;
+        self.added = None;
+        self.folder_note = settings::settings_path().and_then(|file| {
+            settings::remember_folder(&file, &self.dir, &keys::default_key_dir())
+                .err()
+                .map(|e| {
+                    format!(
+                        "This folder is used now, but could not be remembered for next time: {e}"
+                    )
+                })
+        });
     }
 
     fn rescan(&mut self) {
@@ -555,13 +580,20 @@ impl App {
             if ui.button("Change…").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_folder()
             {
-                self.keys.dir = p;
-                self.keys.needs_scan = true;
+                self.keys.choose_folder(p);
             }
             if ui.button("Refresh").clicked() {
                 self.keys.needs_scan = true;
             }
+            if self.keys.dir != keys::default_key_dir()
+                && ui.button("Use the default folder").clicked()
+            {
+                self.keys.choose_folder(keys::default_key_dir());
+            }
         });
+        if let Some(note) = &self.keys.folder_note {
+            ui.colored_label(AMBER, note);
+        }
         if let Some(e) = &self.keys.scan_error {
             ui.colored_label(RED, e);
         }

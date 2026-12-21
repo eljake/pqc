@@ -55,7 +55,8 @@ pub const SECTIONS: &[Section] = &[
         body: &[
             "Your keys are kept in {key_dir}. The Keys tab lists them. When someone sends you \
              their public key, use Add a public key… to put a copy in that folder, so you can pick \
-             it when you encrypt. Change… points the tab at another folder.",
+             it when you encrypt. Change… points the tab at another folder, which is remembered \
+             for next time.",
             "Share the .pub file freely. Never share the .sec file, and keep a backup of it: if it \
              is lost, or you forget its passphrase, files encrypted to you cannot be opened, and \
              nobody can reset that.",
@@ -96,7 +97,6 @@ pub const SECTIONS: &[Section] = &[
         body: &[
             "- Sign files, check signatures, delete a key, or securely erase the original after \
              encrypting. The command-line program pqc does all of these.",
-            "- Remember the key folder you chose between runs.",
             "The passphrase box is an ordinary text field: the toolkit may keep copies of what you \
              type in memory. For the most sensitive work, prefer the command-line program. It \
              has also not been tested with screen readers.",
