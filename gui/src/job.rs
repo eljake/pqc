@@ -19,6 +19,15 @@ pub enum Op {
     Encrypt(EncryptJob),
     Decrypt(DecryptJob),
     Keygen(KeygenJob),
+    Passphrase(PassphraseJob),
+}
+
+/// Change a secret key's passphrase, add one to an unprotected key, or take it off.
+pub struct PassphraseJob {
+    /// The secret key file (`.sec`).
+    pub key: PathBuf,
+    /// Store the key without a passphrase (otherwise a new one is asked for).
+    pub remove: bool,
 }
 
 pub struct KeygenJob {
@@ -84,6 +93,7 @@ pub enum Summary {
     Encrypted(api::EncryptReport),
     Decrypted(api::DecryptReport),
     KeyCreated(api::KeygenReport),
+    PassphraseChanged(api::ChangePassphraseReport),
 }
 
 pub struct Outcome {
@@ -201,6 +211,24 @@ fn run(
                 &mut notices,
             )
             .map(Summary::Decrypted)
+        }
+        Op::Passphrase(job) => {
+            // The current passphrase is asked for only if the key has one.
+            let old = || ask(Purpose::UnlockKey);
+            let new = || ask(Purpose::NewPassphrase);
+            api::change_passphrase(
+                &api::ChangePassphraseRequest {
+                    key: &job.key,
+                    ask_old: &old,
+                    new: if job.remove {
+                        api::NewPassphrase::Remove
+                    } else {
+                        api::NewPassphrase::Ask(&new)
+                    },
+                },
+                &mut notices,
+            )
+            .map(Summary::PassphraseChanged)
         }
         Op::Keygen(job) => (|| -> pqc::Result<Summary> {
             // Like the command line: ask for the passphrase before creating anything.
@@ -496,6 +524,85 @@ mod tests {
             std::fs::read(d.join("k.sec")).unwrap(),
             before,
             "never overwritten"
+        );
+    }
+
+    fn passphrase_job(key: &Path, remove: bool) -> Op {
+        Op::Passphrase(PassphraseJob {
+            key: key.to_path_buf(),
+            remove,
+        })
+    }
+
+    #[test]
+    fn a_keys_passphrase_can_be_added_changed_and_removed() {
+        let d = scratch("passwd");
+        let h = spawn(keygen_job(&d, "k", false), || {});
+        let Ok(Summary::KeyCreated(r)) = drive(&h, vec![], |_, _| {}).2.result else {
+            panic!("keygen")
+        };
+        let key = r.secret_key;
+        let state = || api::secret_key_info(&key).unwrap().encrypted;
+        assert!(!state());
+
+        // add one to an unprotected key: only the new passphrase is asked for
+        let h = spawn(passphrase_job(&key, false), || {});
+        let (_, asked, out) = drive(&h, vec![Some("first passphrase 1")], |_, _| {});
+        assert_eq!(asked, [Purpose::NewPassphrase]);
+        assert!(matches!(out.result, Ok(Summary::PassphraseChanged(ref c)) if c.encrypted));
+        assert!(state());
+
+        // change it: the old one, then the new one
+        let h = spawn(passphrase_job(&key, false), || {});
+        let (_, asked, out) = drive(
+            &h,
+            vec![Some("first passphrase 1"), Some("second passphrase 2")],
+            |_, _| {},
+        );
+        assert_eq!(asked, [Purpose::UnlockKey, Purpose::NewPassphrase]);
+        assert!(out.result.is_ok());
+
+        // a wrong current passphrase is an error, and the file is untouched
+        let before = std::fs::read(&key).unwrap();
+        let h = spawn(passphrase_job(&key, false), || {});
+        let (_, asked, out) = drive(&h, vec![Some("not the passphrase")], |_, _| {});
+        assert_eq!(asked, [Purpose::UnlockKey]);
+        assert!(!out.cancelled && out.result.is_err_and(|e| e != "cancelled"));
+        assert_eq!(std::fs::read(&key).unwrap(), before);
+
+        // declining a dialog cancels, and the file is untouched
+        let h = spawn(passphrase_job(&key, false), || {});
+        let (_, _, out) = drive(&h, vec![Some("second passphrase 2"), None], |_, _| {});
+        assert!(out.cancelled);
+        assert_eq!(std::fs::read(&key).unwrap(), before);
+
+        // a new passphrase that is too short is refused
+        let h = spawn(passphrase_job(&key, false), || {});
+        let (_, _, out) = drive(
+            &h,
+            vec![Some("second passphrase 2"), Some("short")],
+            |_, _| {},
+        );
+        assert!(out.result.is_err_and(|e| e.contains("too short")));
+        assert_eq!(std::fs::read(&key).unwrap(), before);
+
+        // remove it: one question, and a warning comes back
+        let h = spawn(passphrase_job(&key, true), || {});
+        let (_, asked, out) = drive(&h, vec![Some("second passphrase 2")], |_, _| {});
+        assert_eq!(asked, [Purpose::UnlockKey]);
+        assert!(matches!(out.result, Ok(Summary::PassphraseChanged(ref c)) if !c.encrypted));
+        assert!(out.notices.iter().any(|n| n.text().contains("UNENCRYPTED")));
+        assert!(!state());
+        // the key still works: it can be exported again without any passphrase
+        assert!(
+            api::export_public(&api::ExportRequest {
+                key: &key,
+                ask: &|| Err("must not ask".into()),
+                meta: Default::default(),
+                created: None,
+                output: Some(d.join("again.pub")),
+            })
+            .is_ok()
         );
     }
 

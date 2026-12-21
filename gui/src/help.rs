@@ -53,9 +53,9 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "Keys and fingerprints",
         body: &[
-            "Your keys are kept in {key_dir}. The Keys tab lists them, and any public key that \
-             someone sent you can be put in the same folder to find it again. Change… points the \
-             tab at another folder.",
+            "Your keys are kept in {key_dir}. The Keys tab lists them. When someone sends you \
+             their public key, use Add a public key… to put a copy in that folder, so you can pick \
+             it when you encrypt. Change… points the tab at another folder.",
             "Share the .pub file freely. Never share the .sec file, and keep a backup of it: if it \
              is lost, or you forget its passphrase, files encrypted to you cannot be opened, and \
              nobody can reset that.",
@@ -71,8 +71,10 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "Passphrases",
         body: &[
-            "A passphrase on a secret key protects the key file if someone copies it. Use at least \
-             12 characters; a few random words are easy to remember and hard to guess.",
+            "A passphrase on a secret key protects the key file if someone copies it. Change \
+             passphrase… on a key card sets a new one, and Remove passphrase… takes it off, which \
+             you should rarely want. Use at least 12 characters; a few random words are easy to \
+             remember and hard to guess.",
             "A passphrase used to encrypt a file is the only key to it: send it to the recipient \
              by a different route than the file. It cannot be recovered if forgotten.",
             "Turning the passphrase off when you create a key means anyone who gets the .sec file \
@@ -92,9 +94,8 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "What this prototype cannot do yet",
         body: &[
-            "- Sign files, check signatures, change or remove a key's passphrase, delete a key, or \
-             securely erase the original after encrypting. The command-line program pqc does \
-             all of these.",
+            "- Sign files, check signatures, delete a key, or securely erase the original after \
+             encrypting. The command-line program pqc does all of these.",
             "- Remember the key folder you chose between runs.",
             "The passphrase box is an ordinary text field: the toolkit may keep copies of what you \
              type in memory. For the most sensitive work, prefer the command-line program. It \

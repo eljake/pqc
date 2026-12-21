@@ -439,8 +439,11 @@ A window with four tabs, built with [egui](https://github.com/emilk/egui):
   (those with a `.sec` file) show their fingerprint, comment, expiry and whether
   the secret key is protected by a passphrase, with a button to encrypt to a key or
   to use it for decrypting. Public keys that other people sent you can live in the
-  same folder and are listed separately. The fingerprint has a Copy button, for
-  checking it with the key's owner.
+  same folder and are listed separately (*Add a public key…* copies one there,
+  after checking that it really is a public key, and never overwrites anything).
+  The fingerprint has a Copy button, for checking it with the key's owner. A key
+  card can also add, change or remove the passphrase of its secret key (*Change passphrase…*, *Remove passphrase…*); removing
+  it asks for confirmation first.
   *Create a new key* takes a name, a type (encryption or signing), an optional
   comment and expiry, and a passphrase (on by default; a warning shows if you turn
   it off). The folder is `~/Library/Application Support/pqc/keys` on macOS,

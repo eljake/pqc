@@ -61,7 +61,9 @@ Thanks to Alex for suggesting this.
   - [x] A help page in the window
   - [ ] Sign and verify
   - [x] Key generation and a key list (with fingerprints, expiry and passphrase status)
-  - [ ] Change or remove a key's passphrase, delete a key, remember the key folder
+  - [x] Add a public key someone sent you to the key folder
+  - [x] Add, change or remove a key's passphrase
+  - [ ] Delete a key, remember the key folder
   - [x] Show the fingerprint prominently when adding a key (public keys when encrypting)
   - [x] Run crypto on a background thread with progress for large files, and cancel
   - [ ] A password widget that does not leave copies of the passphrase (see the threat model)

@@ -10,8 +10,8 @@ use pqc::api::{self, KeyKind, Notice, Progress};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::job::{
-    self, AskRequest, DecryptJob, EncryptJob, Event, Handle, KeygenJob, Op, Outcome, Purpose,
-    Summary, Target,
+    self, AskRequest, DecryptJob, EncryptJob, Event, Handle, KeygenJob, Op, Outcome, PassphraseJob,
+    Purpose, Summary, Target,
 };
 use crate::keys::{self, EXPIRY_CHOICES, Entry};
 
@@ -111,12 +111,15 @@ struct KeysState {
     comment: String,
     /// An index into `EXPIRY_CHOICES`.
     expiry: usize,
+    /// How the last "Add a public key" went (Ok is shown green, Err red).
+    added: Option<Result<String, String>>,
 }
 
 impl KeysState {
     fn new() -> Self {
         KeysState {
             dir: keys::default_key_dir(),
+            added: None,
             entries: Vec::new(),
             scan_error: None,
             needs_scan: true,
@@ -148,6 +151,10 @@ enum KeyAction {
     EncryptTo(PathBuf),
     DecryptWith(PathBuf),
     Copy(String),
+    /// Add or change the passphrase of this secret key.
+    Passphrase(PathBuf),
+    /// Take the passphrase off this secret key (asks first).
+    RemovePassphrase(PathBuf),
 }
 
 pub struct App {
@@ -161,6 +168,8 @@ pub struct App {
     ask: Option<AskDialog>,
     /// A job waiting for the person to agree to replace an existing file.
     confirm: Option<(Op, PathBuf, &'static str)>,
+    /// A key whose passphrase the user is about to remove.
+    confirm_remove: Option<PathBuf>,
 }
 
 impl Default for App {
@@ -185,6 +194,7 @@ impl Default for App {
             phase: Phase::Idle,
             ask: None,
             confirm: None,
+            confirm_remove: None,
         }
     }
 }
@@ -281,7 +291,10 @@ impl App {
         let what = *what;
         if let Some(outcome) = finished {
             self.ask = None;
-            if matches!(outcome.result, Ok(Summary::KeyCreated(_))) {
+            if matches!(
+                outcome.result,
+                Ok(Summary::KeyCreated(_) | Summary::PassphraseChanged(_))
+            ) {
                 self.keys.needs_scan = true;
                 self.keys.name.clear();
                 self.keys.comment.clear();
@@ -567,9 +580,35 @@ impl App {
         ui.add_space(6.0);
         ui.label(RichText::new(format!("Public keys of others ({})", others.len())).strong());
         if others.is_empty() {
-            ui.weak(
-                "Put a public key someone sent you (.pub) in the folder, and it shows up here.",
-            );
+            ui.weak("Add the public key (.pub) that someone sent you, and it shows up here.");
+        }
+        if ui.button("Add a public key…").clicked()
+            && let Some(src) = rfd::FileDialog::new()
+                .set_title("Choose the public key you were sent")
+                .add_filter("Public key", &["pub"])
+                .add_filter("Any file", &["*"])
+                .pick_file()
+        {
+            self.keys.added = Some(match keys::import_public(&self.keys.dir, &src) {
+                Ok(got) => {
+                    self.keys.needs_scan = true;
+                    Ok(format!(
+                        "Added “{}”. Check its fingerprint with its owner before you trust it: {}",
+                        got.name,
+                        fingerprint_lines(&got.fingerprint).replace('\n', "")
+                    ))
+                }
+                Err(e) => Err(e),
+            });
+        }
+        match &self.keys.added {
+            Some(Ok(m)) => {
+                ui.colored_label(GREEN, m);
+            }
+            Some(Err(e)) => {
+                ui.colored_label(RED, e);
+            }
+            None => {}
         }
         for e in &others {
             key_card(ui, e, &mut action);
@@ -579,6 +618,15 @@ impl App {
 
         match action {
             Some(KeyAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(KeyAction::Passphrase(key)) => {
+                let job = PassphraseJob { key, remove: false };
+                self.launch(
+                    &ui.ctx().clone(),
+                    Op::Passphrase(job),
+                    "Changing passphrase",
+                );
+            }
+            Some(KeyAction::RemovePassphrase(key)) => self.confirm_remove = Some(key),
             Some(KeyAction::EncryptTo(p)) => {
                 self.load_key(p);
                 self.enc.mode = EncryptMode::Keys;
@@ -794,6 +842,20 @@ impl App {
                             format!("{what} encrypted to {to}: {}", at.unwrap_or_default()),
                         );
                     }
+                    Ok(Summary::PassphraseChanged(r)) => {
+                        let name = file_name(&r.key);
+                        if r.encrypted {
+                            ui.colored_label(
+                                GREEN,
+                                format!("The passphrase of “{name}” is changed."),
+                            );
+                        } else {
+                            ui.colored_label(
+                                AMBER,
+                                format!("“{name}” no longer has a passphrase. Anyone who gets the file can use it."),
+                            );
+                        }
+                    }
                     Ok(Summary::KeyCreated(r)) => {
                         let name = r
                             .public_key
@@ -879,19 +941,76 @@ impl App {
         }
     }
 
+    fn show_confirm_remove(&mut self, ctx: &egui::Context) {
+        let Some(key) = &self.confirm_remove else {
+            return;
+        };
+        let name = file_name(key);
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_remove")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Remove the passphrase?");
+            ui.label(format!(
+                "“{name}” will be stored without a passphrase. Anyone who gets the file, or a \
+                 backup of it, can read everything encrypted to you."
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+                if ui
+                    .button(RichText::new("Remove passphrase").color(RED))
+                    .clicked()
+                {
+                    choice = Some(true);
+                }
+            });
+        });
+        if modal.should_close() {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) => {
+                if let Some(key) = self.confirm_remove.take() {
+                    let job = PassphraseJob { key, remove: true };
+                    self.launch(ctx, Op::Passphrase(job), "Removing passphrase");
+                }
+            }
+            Some(false) => self.confirm_remove = None,
+            None => {}
+        }
+    }
+
     fn show_ask(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.ask else {
             return;
         };
         let confirm = d.req.purpose == Purpose::NewPassphrase;
-        let (title, hint) = match d.req.purpose {
-            Purpose::UnlockKey => ("Unlock your key", "The passphrase of your secret key."),
-            Purpose::FilePassphrase => {
+        let for_key = matches!(
+            &self.phase,
+            Phase::Running { what, .. } if what.contains("passphrase") || *what == "Creating key"
+        );
+        let (title, hint) = match (d.req.purpose, for_key) {
+            (Purpose::UnlockKey, true) => (
+                "Current passphrase",
+                "The passphrase this secret key has now.",
+            ),
+            (Purpose::UnlockKey, false) => {
+                ("Unlock your key", "The passphrase of your secret key.")
+            }
+            (Purpose::FilePassphrase, _) => {
                 ("Passphrase", "The passphrase this file was encrypted with.")
             }
-            Purpose::NewPassphrase => (
+            (Purpose::NewPassphrase, true) => (
+                "New passphrase for the key",
+                "At least 12 characters. If you forget it, the key cannot be used: files \
+                 encrypted to it cannot be opened.",
+            ),
+            (Purpose::NewPassphrase, false) => (
                 "Choose a passphrase",
-                "At least 12 characters. Anyone who knows it can decrypt, and if it is lost the file cannot be recovered.",
+                "At least 12 characters. Anyone who knows it can decrypt, and if it is lost the \
+                 file cannot be recovered.",
             ),
         };
         let (mut submit, mut cancel) = (false, false);
@@ -1037,10 +1156,27 @@ fn key_card(ui: &mut egui::Ui, e: &Entry, action: &mut Option<KeyAction>) {
         };
         match &e.secret_info {
             Some(Ok(s)) if s.encrypted => {
-                ui.weak("The secret key is protected by a passphrase.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("The secret key is protected by a passphrase.");
+                    if let Some(p) = &e.secret {
+                        if ui.small_button("Change passphrase…").clicked() {
+                            *action = Some(KeyAction::Passphrase(p.clone()));
+                        }
+                        if ui.small_button("Remove passphrase…").clicked() {
+                            *action = Some(KeyAction::RemovePassphrase(p.clone()));
+                        }
+                    }
+                });
             }
             Some(Ok(_)) => {
-                ui.colored_label(AMBER, "The secret key is NOT protected by a passphrase.");
+                ui.horizontal(|ui| {
+                    ui.colored_label(AMBER, "The secret key is NOT protected by a passphrase.");
+                    if let Some(p) = &e.secret
+                        && ui.small_button("Add a passphrase…").clicked()
+                    {
+                        *action = Some(KeyAction::Passphrase(p.clone()));
+                    }
+                });
             }
             Some(Err(err)) => {
                 ui.colored_label(RED, err);
@@ -1165,7 +1301,10 @@ impl eframe::App for App {
                 ui.weak("post-quantum encryption · prototype");
             });
             ui.separator();
-            let busy = self.running() || self.ask.is_some() || self.confirm.is_some();
+            let busy = self.running()
+                || self.ask.is_some()
+                || self.confirm.is_some()
+                || self.confirm_remove.is_some();
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Encrypt, "Encrypt");
@@ -1190,6 +1329,7 @@ impl eframe::App for App {
                 });
         });
         self.show_confirm(&ctx);
+        self.show_confirm_remove(&ctx);
         self.show_ask(&ctx);
     }
 }

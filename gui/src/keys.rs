@@ -100,6 +100,76 @@ pub fn scan(dir: &Path) -> Result<Vec<Entry>, String> {
     Ok(by_name.into_values().collect())
 }
 
+/// A public key that was copied into the key folder.
+#[derive(Debug)]
+pub struct Imported {
+    pub name: String,
+    pub fingerprint: String,
+}
+
+/// More than this is not a public key file (they are a few kilobytes).
+const MAX_PUBLIC_KEY_FILE: u64 = 64 * 1024;
+
+/// Copy a public key someone sent into the key folder, as `<name>.pub`, where
+/// the name is the file's. Only a valid public key is accepted, nothing is
+/// ever overwritten, and the messages say what is wrong and what to do.
+pub fn import_public(dir: &Path, src: &Path) -> Result<Imported, String> {
+    let shown = src.file_name().map_or_else(
+        || src.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let meta = fs::metadata(src).map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a file."));
+    }
+    if meta.len() > MAX_PUBLIC_KEY_FILE {
+        return Err(format!("{shown} is too large to be a public key."));
+    }
+    let info = match api::key_info(src) {
+        Ok(info) => info,
+        Err(_) if api::secret_key_info(src).is_ok() => {
+            return Err(format!(
+                "{shown} is a SECRET key, not a public key. Choose the .pub file instead, and \
+                 keep secret keys to yourself."
+            ));
+        }
+        Err(_) => return Err(format!("{shown} is not a valid public key file.")),
+    };
+
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("{shown} has a name that cannot be used."))?
+        .trim()
+        .to_string();
+    let dest = dir.join(format!("{stem}.pub"));
+    if dest.exists() {
+        return Err(match api::key_info(&dest) {
+            Ok(old) if old.fingerprint == info.fingerprint => {
+                format!("That key is already in the folder, as “{stem}”.")
+            }
+            _ => format!(
+                "A different key called “{stem}” is already in the folder. Rename the file you \
+                 are adding, then add it again."
+            ),
+        });
+    }
+    check_name(dir, &stem)?;
+
+    let bytes = fs::read(src).map_err(|e| format!("{shown}: {e}"))?;
+    ensure_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
+    std::io::Write::write_all(&mut out, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(Imported {
+        name: stem,
+        fingerprint: info.fingerprint,
+    })
+}
+
 /// Whether `name` can be used for a new key in `dir`; the message says why not.
 pub fn check_name(dir: &Path, name: &str) -> Result<(), String> {
     let n = name.trim();
@@ -260,6 +330,94 @@ mod tests {
         // either file existing is enough
         fs::write(d.join("half.sec"), "x").unwrap();
         assert!(check_name(&d, "half").is_err());
+    }
+
+    #[test]
+    fn a_public_key_can_be_added_to_the_folder() {
+        let d = scratch("import");
+        let there = scratch("import-from");
+        let carol = make(&there, "carol", KeyKind::Hybrid);
+        // into a folder that does not exist yet, from a file with another extension
+        fs::copy(&carol.public_key, there.join("carol-key.txt")).unwrap();
+        let keys = d.join("new/keys");
+        let got = import_public(&keys, &there.join("carol-key.txt")).unwrap();
+        assert_eq!(got.name, "carol-key");
+        assert_eq!(got.fingerprint, carol.fingerprint);
+        assert_eq!(
+            fs::read(keys.join("carol-key.pub")).unwrap(),
+            fs::read(&carol.public_key).unwrap()
+        );
+        // it is listed as somebody else's key
+        let entries = scan(&keys).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_mine());
+        assert_eq!(
+            entries[0]
+                .info
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .fingerprint,
+            carol.fingerprint
+        );
+    }
+
+    #[test]
+    fn only_a_valid_public_key_is_added_and_nothing_is_overwritten() {
+        let d = scratch("import2");
+        let there = scratch("import2-from");
+        let carol = make(&there, "carol", KeyKind::Hybrid);
+        let dave = make(&there, "dave", KeyKind::Hybrid);
+        import_public(&d, &carol.public_key).unwrap();
+        let before = fs::read(d.join("carol.pub")).unwrap();
+
+        // the same key again, and a different key with the same file name
+        let again = import_public(&d, &carol.public_key).unwrap_err();
+        assert!(again.contains("already in the folder"), "{again}");
+        let other = there.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::copy(&dave.public_key, other.join("carol.pub")).unwrap();
+        let clash = import_public(&d, &other.join("carol.pub")).unwrap_err();
+        assert!(clash.contains("different key"), "{clash}");
+        assert_eq!(fs::read(d.join("carol.pub")).unwrap(), before);
+
+        // a secret key is recognised and refused with a clear message
+        let secret = import_public(&d, &carol.secret_key).unwrap_err();
+        assert!(secret.contains("SECRET"), "{secret}");
+        assert!(!d.join("carol.sec").exists());
+
+        // not keys at all
+        fs::write(there.join("note.txt"), "hello").unwrap();
+        assert!(
+            import_public(&d, &there.join("note.txt"))
+                .unwrap_err()
+                .contains("not a valid")
+        );
+        assert!(
+            import_public(&d, &there)
+                .unwrap_err()
+                .contains("not a file")
+        );
+        assert!(import_public(&d, &there.join("missing.pub")).is_err());
+        fs::write(there.join("huge.pub"), vec![b'x'; 70_000]).unwrap();
+        assert!(
+            import_public(&d, &there.join("huge.pub"))
+                .unwrap_err()
+                .contains("too large")
+        );
+
+        // our own secret key of the same name blocks the name
+        make(&d, "erin", KeyKind::Hybrid);
+        fs::remove_file(d.join("erin.pub")).unwrap();
+        let erin = make(&there, "erin", KeyKind::Hybrid);
+        assert!(
+            import_public(&d, &erin.public_key)
+                .unwrap_err()
+                .contains("already a key")
+        );
+
+        assert_eq!(scan(&d).unwrap().len(), 2); // carol, and erin's lone .sec
     }
 
     #[test]
