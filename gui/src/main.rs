@@ -10,7 +10,7 @@ fn main() -> eframe::Result {
     pqc::mem::harden();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 600.0])
+            .with_inner_size([660.0, 680.0])
             .with_min_inner_size([520.0, 420.0])
             .with_drag_and_drop(true),
         ..Default::default()

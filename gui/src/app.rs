@@ -387,7 +387,7 @@ impl App {
                 });
                 match self.keyinfo.get(path) {
                     Some(Ok(k)) => {
-                        ui.monospace(&k.fingerprint);
+                        ui.monospace(fingerprint_lines(&k.fingerprint));
                         let mut line = match k.kind {
                             KeyKind::Hybrid => "encryption key".to_string(),
                             KeyKind::MlKemOnly => "encryption key (legacy ML-KEM only)".into(),
@@ -537,8 +537,8 @@ impl App {
 
     fn keys_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Key folder").strong());
+        ui.monospace(self.keys.dir.display().to_string());
         ui.horizontal(|ui| {
-            ui.monospace(self.keys.dir.display().to_string());
             if ui.button("Change…").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_folder()
             {
@@ -597,14 +597,44 @@ impl App {
         egui::CollapsingHeader::new(RichText::new("Create a new key").strong())
             .default_open(self.keys.entries.is_empty())
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.keys.name)
-                            .hint_text("for example: alice")
-                            .desired_width(220.0),
-                    );
-                });
+                egui::Grid::new("new_key")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.keys.name)
+                                .hint_text("for example: alice")
+                                .desired_width(240.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Type");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.keys.kind, KeyKind::Hybrid, "Encryption");
+                            ui.radio_value(&mut self.keys.kind, KeyKind::Signing, "Signing");
+                        });
+                        ui.end_row();
+
+                        ui.label("Comment");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.keys.comment)
+                                .hint_text("optional, for example your name or e-mail")
+                                .char_limit(200)
+                                .desired_width(360.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Expires");
+                        egui::ComboBox::from_id_salt("expiry")
+                            .selected_text(EXPIRY_CHOICES[self.keys.expiry].0)
+                            .show_ui(ui, |ui| {
+                                for (i, (label, _)) in EXPIRY_CHOICES.iter().enumerate() {
+                                    ui.selectable_value(&mut self.keys.expiry, i, *label);
+                                }
+                            });
+                        ui.end_row();
+                    });
                 let name_ok = keys::check_name(&self.keys.dir, &self.keys.name);
                 match &name_ok {
                     Err(why) if !self.keys.name.trim().is_empty() => {
@@ -616,35 +646,10 @@ impl App {
                     }
                     Err(_) => {}
                 }
-                ui.horizontal(|ui| {
-                    ui.label("Type");
-                    ui.radio_value(&mut self.keys.kind, KeyKind::Hybrid, "Encryption");
-                    ui.radio_value(&mut self.keys.kind, KeyKind::Signing, "Signing");
-                });
                 if self.keys.kind == KeyKind::Signing {
                     ui.weak("A signing key proves who wrote a file. It cannot encrypt or decrypt.");
                 }
-                ui.horizontal(|ui| {
-                    ui.label("Comment");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.keys.comment)
-                            .hint_text(
-                                "optional: your name or e-mail, shown to people who add your key",
-                            )
-                            .char_limit(200)
-                            .desired_width(360.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Expires");
-                    egui::ComboBox::from_id_salt("expiry")
-                        .selected_text(EXPIRY_CHOICES[self.keys.expiry].0)
-                        .show_ui(ui, |ui| {
-                            for (i, (label, _)) in EXPIRY_CHOICES.iter().enumerate() {
-                                ui.selectable_value(&mut self.keys.expiry, i, *label);
-                            }
-                        });
-                });
+                ui.weak("The comment is shown to people who add your public key.");
                 ui.checkbox(
                     &mut self.keys.protect,
                     "Protect the secret key with a passphrase (recommended)",
@@ -656,7 +661,19 @@ impl App {
                     );
                 }
                 ui.add_space(4.0);
-                let go = ui.add_enabled(name_ok.is_ok(), egui::Button::new("Create key"));
+                let go = ui
+                    .horizontal(|ui| {
+                        let go = ui.add_enabled(name_ok.is_ok(), egui::Button::new("Create key"));
+                        if name_ok.is_err() {
+                            ui.weak(if self.keys.name.trim().is_empty() {
+                                "Give the key a name."
+                            } else {
+                                "Fix the name first."
+                            });
+                        }
+                        go
+                    })
+                    .inner;
                 if go.clicked() {
                     let comment = self.keys.comment.trim();
                     let job = KeygenJob {
@@ -782,12 +799,9 @@ impl App {
                             .public_key
                             .file_stem()
                             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        ui.colored_label(GREEN, format!("Key “{name}” created."));
-                        ui.monospace(&r.fingerprint);
-                        ui.weak(
-                            "Give the .pub file to people who should encrypt to you, and keep the \
-                             .sec file secret and backed up: if it is lost, files encrypted to you \
-                             cannot be opened.",
+                        ui.colored_label(
+                            GREEN,
+                            format!("Key “{name}” created. It is listed above."),
                         );
                     }
                     Ok(Summary::Decrypted(r)) => {
@@ -805,7 +819,7 @@ impl App {
                                 AMBER,
                                 "This file was signed, and the signature is valid.",
                             );
-                            ui.monospace(fp);
+                            ui.monospace(fingerprint_lines(fp));
                             ui.weak("Nobody has checked who that is: compare it with the sender's fingerprint.");
                         }
                     }
@@ -954,6 +968,17 @@ impl App {
     }
 }
 
+/// A fingerprint on two lines of four groups: it fits any window width, and is
+/// easier to compare by eye or read aloud. Joining the lines gives it back.
+fn fingerprint_lines(fp: &str) -> String {
+    let groups: Vec<&str> = fp.split('-').collect();
+    if groups.len() <= 4 {
+        return fp.to_string();
+    }
+    let (first, second) = groups.split_at(4);
+    format!("{}-\n{}", first.join("-"), second.join("-"))
+}
+
 /// One key: its fingerprint, dates, and what can be done with it.
 fn key_card(ui: &mut egui::Ui, e: &Entry, action: &mut Option<KeyAction>) {
     ui.group(|ui| {
@@ -971,7 +996,7 @@ fn key_card(ui: &mut egui::Ui, e: &Entry, action: &mut Option<KeyAction>) {
         let expired = match &e.info {
             Some(Ok(k)) => {
                 ui.horizontal(|ui| {
-                    ui.monospace(&k.fingerprint);
+                    ui.monospace(fingerprint_lines(&k.fingerprint));
                     if ui.small_button("Copy").clicked() {
                         *action = Some(KeyAction::Copy(k.fingerprint.clone()));
                     }
@@ -1040,7 +1065,10 @@ fn key_card(ui: &mut egui::Ui, e: &Entry, action: &mut Option<KeyAction>) {
             }
         });
         if e.is_mine() && e.public.is_some() {
-            ui.weak("Share the .pub file. Never share the .sec file.");
+            ui.weak(
+                "Share the .pub file. Never share the .sec file, and back it up: if it is lost, \
+                 files encrypted to you cannot be opened.",
+            );
         }
     });
 }
@@ -1193,6 +1221,17 @@ mod tests {
         assert_eq!(human(1023), "1023 B");
         assert_eq!(human(1536), "1.5 KiB");
         assert_eq!(human(5 * 1024 * 1024), "5.0 MiB");
+    }
+
+    #[test]
+    fn fingerprints_are_shown_on_two_lines_and_nothing_is_lost() {
+        let fp = "f0208e16-89f83c2d-6a3a0ac2-cd70e986-e28a49c5-1bf41267-ab205f5d-0aaf9541";
+        let shown = fingerprint_lines(fp);
+        assert_eq!(shown.lines().count(), 2);
+        assert!(shown.lines().all(|l| l.len() <= 36));
+        assert_eq!(shown.replace('\n', ""), fp);
+        assert_eq!(fingerprint_lines("abcd-efgh"), "abcd-efgh");
+        assert_eq!(fingerprint_lines(""), "");
     }
 
     #[test]
