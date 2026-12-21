@@ -58,6 +58,7 @@ Thanks to Alex for suggesting this.
   - [ ] Rename the library `pqc-core` if a third crate wants the name `pqc`
 - [ ] Desktop GUI as a separate binary (`egui`/`eframe` preferred): prototype in `gui/`
   - [x] Encrypt and decrypt with file pickers, drag and drop and a passphrase dialog
+  - [x] A help page in the window
   - [ ] Sign and verify
   - [x] Key generation and a key list (with fingerprints, expiry and passphrase status)
   - [ ] Change or remove a key's passphrase, delete a key, remember the key folder

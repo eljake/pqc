@@ -24,6 +24,7 @@ enum Tab {
     Encrypt,
     Decrypt,
     Keys,
+    Help,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -299,7 +300,7 @@ impl App {
         match (dropped, self.tab) {
             (Some(p), Tab::Encrypt) => self.set_encrypt_input(p),
             (Some(p), Tab::Decrypt) => self.set_decrypt_input(p),
-            (_, Tab::Keys) | (None, _) => {}
+            (_, Tab::Keys | Tab::Help) | (None, _) => {}
         }
     }
 
@@ -677,7 +678,7 @@ impl App {
         let (ready, label) = match self.tab {
             Tab::Encrypt => (self.encrypt_ready(), "Encrypt"),
             Tab::Decrypt => (self.decrypt_ready(), "Decrypt"),
-            Tab::Keys => return,
+            Tab::Keys | Tab::Help => return,
         };
         ui.horizontal(|ui| {
             let go = ui.add_enabled(ready.is_ok(), egui::Button::new(label));
@@ -692,7 +693,7 @@ impl App {
 
     fn begin(&mut self, ctx: &egui::Context) {
         match self.tab {
-            Tab::Keys => {}
+            Tab::Keys | Tab::Help => {}
             Tab::Encrypt => {
                 let (Some(input), Some(output)) = (self.enc.input.clone(), self.enc.output.path())
                 else {
@@ -1121,6 +1122,15 @@ impl eframe::App for App {
             self.keys.rescan();
         }
 
+        // The status area is pinned to the bottom, so it stays in view while a
+        // long page (the key list, the help) scrolls above it.
+        if !matches!(self.phase, Phase::Idle) {
+            egui::Panel::bottom("status").show(ui, |ui| {
+                ui.add_space(4.0);
+                self.status(ui);
+                ui.add_space(4.0);
+            });
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("pqc");
@@ -1133,19 +1143,23 @@ impl eframe::App for App {
                     ui.selectable_value(&mut self.tab, Tab::Encrypt, "Encrypt");
                     ui.selectable_value(&mut self.tab, Tab::Decrypt, "Decrypt");
                     ui.selectable_value(&mut self.tab, Tab::Keys, "Keys");
+                    ui.selectable_value(&mut self.tab, Tab::Help, "Help");
                 });
-                ui.separator();
-                match self.tab {
-                    Tab::Encrypt => self.encrypt_form(ui),
-                    Tab::Decrypt => self.decrypt_form(ui),
-                    Tab::Keys => self.keys_tab(ui),
-                }
-                if self.tab != Tab::Keys {
-                    self.action_row(ui);
-                }
             });
             ui.separator();
-            self.status(ui);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        match self.tab {
+                            Tab::Encrypt => self.encrypt_form(ui),
+                            Tab::Decrypt => self.decrypt_form(ui),
+                            Tab::Keys => self.keys_tab(ui),
+                            Tab::Help => crate::help::show(ui, &self.keys.dir),
+                        }
+                        self.action_row(ui);
+                    });
+                });
         });
         self.show_confirm(&ctx);
         self.show_ask(&ctx);

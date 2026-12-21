@@ -428,7 +428,7 @@ Passphrase prompts still go to the terminal (use `PQC_PASSPHRASE` and
 cargo run --release -p pqc-gui
 ```
 
-A window with three tabs, built with [egui](https://github.com/emilk/egui):
+A window with four tabs, built with [egui](https://github.com/emilk/egui):
 
 - **Encrypt** a file or a folder (choose it, or drop it on the window) to one or
   more public keys, or to a passphrase. Each chosen key shows its fingerprint,
@@ -446,6 +446,9 @@ A window with three tabs, built with [egui](https://github.com/emilk/egui):
   it off). The folder is `~/Library/Application Support/pqc/keys` on macOS,
   `%APPDATA%\pqc\keys` on Windows and `~/.local/share/pqc/keys` on Linux, and you can
   point the tab at any other folder. Existing keys are never overwritten.
+- **Help** is a short guide inside the window: getting started, encrypting and
+  decrypting, keys and fingerprints, passphrases, what the error messages mean and
+  what the prototype cannot do yet.
 - A **passphrase dialog** appears when one is needed (and never for an unencrypted
   key). A new passphrase is asked for twice and must meet the length rule.
 - The work runs on a **background thread** with a progress bar and a **Cancel**

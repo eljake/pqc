@@ -1,6 +1,7 @@
 //! `pqc-gui`: a graphical interface for pqc (prototype).
 
 mod app;
+mod help;
 mod job;
 mod keys;
 
