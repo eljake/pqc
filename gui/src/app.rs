@@ -576,6 +576,12 @@ impl App {
         }
         if !self.enc.keys.is_empty() {
             ui.weak("Check each fingerprint with the key's owner (by phone, in person).");
+        } else if self.keys.entries.is_empty() {
+            ui.weak(
+                "You have no keys yet. Add the public key someone sent you, or make your own \
+                 on the Keys tab.",
+            );
+            self.go_to_keys_button(ui);
         }
     }
 
@@ -753,6 +759,13 @@ impl App {
             .or_insert_with(|| api::key_info(p).map_err(|e| e.to_string()))
     }
 
+    /// A shortcut to the Keys tab, for the notes that say "make a key there".
+    fn go_to_keys_button(&mut self, ui: &mut egui::Ui) {
+        if ui.small_button("Go to Keys").clicked() {
+            self.tab = Tab::Keys;
+        }
+    }
+
     /// What to say about a chosen signing (secret) key.
     fn signing_key_note(
         &mut self,
@@ -779,6 +792,7 @@ impl App {
             },
             None if none_to_offer => {
                 ui.weak("You have no signing key yet. Make one on the Keys tab (type: Signing).");
+                self.go_to_keys_button(ui);
             }
             None => {}
         }
@@ -817,6 +831,7 @@ impl App {
                     "No signing public key in your key folder yet. Choose a file, or add the \
                      signer's key on the Keys tab.",
                 );
+                self.go_to_keys_button(ui);
             }
             None => {}
         }
@@ -833,6 +848,7 @@ impl App {
 
     fn sign_form(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
             ui.radio_value(&mut self.sign.mode, SignMode::Sign, "Sign a file");
             ui.radio_value(&mut self.sign.mode, SignMode::Check, "Check a signature");
         });
