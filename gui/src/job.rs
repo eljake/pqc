@@ -471,7 +471,9 @@ mod tests {
         let Ok(Summary::KeyCreated(r)) = out.result else {
             panic!("{:?}", out.result.err())
         };
-        assert!(r.encrypted && out.notices.is_empty());
+        // (Windows adds a warning about file permissions, so look for the one that matters)
+        assert!(r.encrypted);
+        assert!(!out.notices.iter().any(|n| n.text().contains("UNENCRYPTED")));
         assert!(api::secret_key_info(&r.secret_key).unwrap().encrypted);
         assert_eq!(crate::keys::scan(&d).unwrap().len(), 2);
     }
