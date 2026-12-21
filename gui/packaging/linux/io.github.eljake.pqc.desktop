@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=pqc
+GenericName=File encryption
+Comment=Post-quantum file and text encryption
+Exec=pqc-gui
+Icon=io.github.eljake.pqc
+Terminal=false
+Categories=Utility;Security;
+Keywords=encryption;encrypt;decrypt;sign;signature;keys;post-quantum;
+StartupWMClass=io.github.eljake.pqc

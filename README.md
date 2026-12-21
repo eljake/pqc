@@ -437,18 +437,26 @@ The apps are **not signed or notarized**, so the system warns the first time:
 - **macOS:** unzip, move `pqc.app` to Applications, then Control-click it and choose
   Open (on macOS 15 and later: open it once, then Privacy & Security in System
   Settings, Open Anyway). Or run `xattr -dr com.apple.quarantine pqc.app`.
-- **Windows:** SmartScreen shows "Windows protected your PC": choose More info,
-  then Run anyway.
-- **Linux:** `tar xzf`, then run `./pqc-gui`. It needs a desktop with the usual
-  file chooser portal (GNOME, KDE and most others have one) for the file dialogs.
+- **Windows:** run `pqc-gui-…-setup.exe` (installs for you alone, no administrator
+  needed, adds a Start menu entry and can add a desktop shortcut; remove it under
+  Installed apps), or unzip `pqc-gui.exe` and run it where it is. SmartScreen
+  shows "Windows protected your PC": choose More info, then Run anyway.
+- **Linux (Debian, Ubuntu and relatives):** `sudo apt install ./pqc-gui_…_amd64.deb`
+  puts it in the application menu. On other distributions, `tar xzf` the archive and
+  run `./install.sh` (for you alone, in `~/.local`; `./install.sh --remove` takes it
+  out again), or just run `./pqc-gui`. It needs a desktop with the usual file
+  chooser portal (GNOME, KDE and most others have one) for the file dialogs.
 
 A window with five tabs, built with [egui](https://github.com/emilk/egui):
 
 - **Encrypt** a file or a folder (choose it, or drop it on the window) to one or
   more public keys, or to a passphrase. Each chosen key shows its fingerprint,
   comment and expiry, so you can check it with its owner before you use it.
-  Expired keys and signing keys are refused. An option writes the result as text.
-- **Decrypt** with your secret key or a passphrase.
+  Expired keys and signing keys are refused. An option writes the result as text,
+  and another also signs it with one of your signing keys.
+- **Decrypt** with your secret key or a passphrase. An option accepts the file
+  only if a particular signer's key signed it (shown with its fingerprint to
+  compare); a file from anyone else is refused and nothing is written.
 - **Sign** writes a detached signature (a small `.sig` file) of a file with one of
   your signing keys, and **checks** a signature against the signer's public key. A
   good signature, a bad one and a real error (an unreadable file, a wrong kind of
@@ -463,8 +471,12 @@ A window with five tabs, built with [egui](https://github.com/emilk/egui):
   same folder and are listed separately (*Add a public key…* copies one there,
   after checking that it really is a public key, and never overwrites anything).
   The fingerprint has a Copy button, for checking it with the key's owner. A key
-  card can also add, change or remove the passphrase of its secret key (*Change passphrase…*, *Remove passphrase…*); removing
-  it asks for confirmation first.
+  card can also add, change or remove the passphrase of its secret key (*Change
+  passphrase…*, *Remove passphrase…*); removing it asks for confirmation first.
+  *Delete…* removes a key from the folder. For one of your own keys it spells out
+  that files encrypted to it can never be opened again and makes you tick that you
+  have a backup or no longer need it; a public key someone sent you is simply
+  removed, and can be added again.
   *Create a new key* takes a name, a type (encryption or signing), an optional
   comment and expiry, and a passphrase (on by default; a warning shows if you turn
   it off). The folder is `~/Library/Application Support/pqc/keys` on macOS,
@@ -479,14 +491,18 @@ A window with five tabs, built with [egui](https://github.com/emilk/egui):
   button; a cancelled or failed run writes nothing. You are asked before an
   existing file is replaced.
 
-It is a prototype: it cannot yet sign while encrypting, require a signature when
-decrypting, or delete a key, and it has not been tested with screen readers. The
-key folder you choose is remembered between runs, in `gui-settings.txt` next to the
+It is a prototype: it cannot yet securely erase the original after encrypting
+(`--shred` on the command line does). Every button, box and field has an accessible
+name, which a test checks, but it has not been tried with a real screen reader. The key folder you choose is remembered between runs, in `gui-settings.txt` next to the
 `keys` folder (one line, safe to edit or delete); if that folder is gone at the
-next start, the default one is shown instead, with a note. The passphrase field is
-a normal toolkit text box, whose copies of what you type are not locked or wiped
-(see the [threat model](THREAT_MODEL.md#secrets-in-memory)); for sensitive use, the
-command line is the more careful choice for now.
+next start, the default one is shown instead, with a note. Passphrases are typed
+into a field of its own (not egui's text box, which keeps an unwiped undo history):
+it holds the text in one fixed, memory-locked buffer, wipes every deleted byte
+at once, and wipes egui's copies of the key presses after reading them. It cannot
+reach copies the system makes before egui sees a key press, and it has no
+copy/cut, undo or selection (see the
+[threat model](THREAT_MODEL.md#secrets-in-memory)); for the most sensitive use,
+the command line is still the more careful choice.
 
 ## Using the library
 

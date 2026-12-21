@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText};
 use pqc::api::{self, KeyKind, Notice, Progress};
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::job::{
     self, AskRequest, DecryptJob, EncryptJob, Event, Handle, KeygenJob, Op, Outcome, PassphraseJob,
     Purpose, SignJob, Summary, Target, VerifyJob,
 };
 use crate::keys::{self, EXPIRY_CHOICES, Entry};
+use crate::secret::{SecretBuf, secret_field};
 use crate::settings;
 
 const GREEN: Color32 = Color32::from_rgb(70, 160, 90);
@@ -87,6 +87,9 @@ struct EncryptForm {
     mode: EncryptMode,
     keys: Vec<PathBuf>,
     armor: bool,
+    /// Also sign, with `sign_key`.
+    sign: bool,
+    sign_key: Option<PathBuf>,
     output: PathField,
 }
 
@@ -94,6 +97,9 @@ struct DecryptForm {
     input: Option<PathBuf>,
     mode: DecryptMode,
     key: Option<PathBuf>,
+    /// Accept the file only if `signer_key` signed it.
+    require: bool,
+    signer_key: Option<PathBuf>,
     output: PathField,
 }
 
@@ -110,12 +116,14 @@ enum Phase {
     },
 }
 
-/// The passphrase dialog. The buffers are zeroed when they are dropped, but
-/// the toolkit keeps its own copies of what is typed (see THREAT_MODEL.md).
+/// The passphrase dialog. What is typed lives in `SecretBuf`s, which wipe
+/// themselves; see `secret.rs` and THREAT_MODEL.md for what that does not cover.
 struct AskDialog {
     req: AskRequest,
-    first: Zeroizing<String>,
-    second: Zeroizing<String>,
+    first: SecretBuf,
+    second: SecretBuf,
+    id_first: egui::Id,
+    id_second: egui::Id,
     error: Option<String>,
     just_opened: bool,
 }
@@ -137,6 +145,8 @@ struct KeysState {
     added: Option<Result<String, String>>,
     /// Something to tell about the key folder setting (shown in amber).
     folder_note: Option<String>,
+    /// How the last deletion went (Ok is shown green, Err red).
+    deleted: Option<Result<String, String>>,
 }
 
 impl KeysState {
@@ -148,6 +158,7 @@ impl KeysState {
         KeysState {
             dir,
             folder_note,
+            deleted: None,
             added: None,
             entries: Vec::new(),
             scan_error: None,
@@ -166,6 +177,7 @@ impl KeysState {
         self.dir = dir;
         self.needs_scan = true;
         self.added = None;
+        self.deleted = None;
         self.folder_note = settings::settings_path().and_then(|file| {
             settings::remember_folder(&file, &self.dir, &keys::default_key_dir())
                 .err()
@@ -201,6 +213,18 @@ enum KeyAction {
     Passphrase(PathBuf),
     /// Take the passphrase off this secret key (asks first).
     RemovePassphrase(PathBuf),
+    /// Delete the key of this name from the key folder (asks first).
+    Delete(String),
+}
+
+/// A key the person is about to delete, and what they have agreed to.
+struct DeleteAsk {
+    name: String,
+    /// We hold its secret key, so deleting it can lose access to files.
+    mine: bool,
+    signing: bool,
+    /// "I have a backup, or I no longer need it", for our own keys.
+    understood: bool,
 }
 
 pub struct App {
@@ -219,6 +243,8 @@ pub struct App {
     confirm: Option<(Op, PathBuf, &'static str)>,
     /// A key whose passphrase the user is about to remove.
     confirm_remove: Option<PathBuf>,
+    /// A key the user is about to delete.
+    confirm_delete: Option<DeleteAsk>,
 }
 
 impl Default for App {
@@ -230,12 +256,16 @@ impl Default for App {
                 mode: EncryptMode::Keys,
                 keys: Vec::new(),
                 armor: false,
+                sign: false,
+                sign_key: None,
                 output: PathField::default(),
             },
             dec: DecryptForm {
                 input: None,
                 mode: DecryptMode::Key,
                 key: None,
+                require: false,
+                signer_key: None,
                 output: PathField::default(),
             },
             sign: SignForm::default(),
@@ -246,6 +276,7 @@ impl Default for App {
             ask: None,
             confirm: None,
             confirm_remove: None,
+            confirm_delete: None,
         }
     }
 }
@@ -351,8 +382,10 @@ impl App {
                 Event::Ask(req) => {
                     self.ask = Some(AskDialog {
                         req,
-                        first: Zeroizing::default(),
-                        second: Zeroizing::default(),
+                        first: SecretBuf::new(),
+                        second: SecretBuf::new(),
+                        id_first: egui::Id::unique("passphrase"),
+                        id_second: egui::Id::unique("passphrase again"),
                         error: None,
                         just_opened: true,
                     });
@@ -453,6 +486,25 @@ impl App {
         }
         ui.add_space(8.0);
 
+        ui.checkbox(
+            &mut self.enc.sign,
+            "Also sign it, so the recipient knows it came from me",
+        );
+        if self.enc.sign {
+            let options = self.signing_keys(true);
+            let dialog = self.key_dialog().add_filter("Secret key", &["sec"]);
+            key_picker(
+                ui,
+                "enc_sign_key",
+                &mut self.enc.sign_key,
+                &options,
+                dialog,
+                "Choose your signing key",
+            );
+            self.signing_key_note(ui, self.enc.sign_key.clone(), options.is_empty());
+        }
+        ui.add_space(8.0);
+
         ui.label(RichText::new("Save as").strong());
         let was = self.enc.armor;
         ui.checkbox(
@@ -545,6 +597,18 @@ impl App {
                 }
             }
         }
+        if self.enc.sign {
+            match self
+                .enc
+                .sign_key
+                .as_ref()
+                .and_then(|k| self.secretinfo.get(k))
+            {
+                Some(Ok(i)) if i.kind == KeyKind::Signing => {}
+                Some(_) => return Err("Choose a signing key."),
+                None => return Err("Choose your signing key."),
+            }
+        }
         Ok(())
     }
 
@@ -593,6 +657,31 @@ impl App {
         }
         ui.add_space(8.0);
 
+        ui.checkbox(
+            &mut self.dec.require,
+            "Only accept it if it was signed by a particular person",
+        );
+        if self.dec.require {
+            let options = self.signing_keys(false);
+            let dialog = self.key_dialog().add_filter("Public key", &["pub"]);
+            key_picker(
+                ui,
+                "dec_signer",
+                &mut self.dec.signer_key,
+                &options,
+                dialog,
+                "Choose the signer's public key",
+            );
+            self.signer_key_note(
+                ui,
+                self.dec.signer_key.clone(),
+                options.is_empty(),
+                "The file is opened only if this key signed it. Compare the fingerprint with \
+                 the signer's.",
+            );
+        }
+        ui.add_space(8.0);
+
         ui.label(RichText::new("Save as").strong());
         path_field(
             ui,
@@ -609,6 +698,18 @@ impl App {
         }
         if self.dec.mode == DecryptMode::Key && self.dec.key.is_none() {
             return Err("Choose your secret key.");
+        }
+        if self.dec.require {
+            match self
+                .dec
+                .signer_key
+                .as_ref()
+                .and_then(|k| self.keyinfo.get(k))
+            {
+                Some(Ok(i)) if i.kind == KeyKind::Signing => {}
+                Some(_) => return Err("Choose a signing public key."),
+                None => return Err("Choose the signer's public key."),
+            }
         }
         if self.dec.output.path().is_none() {
             return Err("Choose where to save the result.");
@@ -650,6 +751,84 @@ impl App {
         self.keyinfo
             .entry(p.to_path_buf())
             .or_insert_with(|| api::key_info(p).map_err(|e| e.to_string()))
+    }
+
+    /// What to say about a chosen signing (secret) key.
+    fn signing_key_note(
+        &mut self,
+        ui: &mut egui::Ui,
+        chosen: Option<PathBuf>,
+        none_to_offer: bool,
+    ) {
+        match chosen {
+            Some(p) => match self.secret_info(&p).clone() {
+                Err(e) => {
+                    ui.colored_label(RED, e);
+                }
+                Ok(i) if i.kind != KeyKind::Signing => {
+                    ui.colored_label(
+                        RED,
+                        "That is an encryption key. A signature needs a signing key: make one \
+                         on the Keys tab.",
+                    );
+                }
+                Ok(i) if i.encrypted => {
+                    ui.weak("You will be asked for its passphrase.");
+                }
+                Ok(_) => {}
+            },
+            None if none_to_offer => {
+                ui.weak("You have no signing key yet. Make one on the Keys tab (type: Signing).");
+            }
+            None => {}
+        }
+    }
+
+    /// What to say about a chosen signer's public key: its fingerprint, and `advice`.
+    fn signer_key_note(
+        &mut self,
+        ui: &mut egui::Ui,
+        chosen: Option<PathBuf>,
+        none_to_offer: bool,
+        advice: &str,
+    ) {
+        match chosen {
+            Some(p) => match self.public_info(&p).clone() {
+                Err(e) => {
+                    ui.colored_label(RED, e);
+                }
+                Ok(i) if i.kind != KeyKind::Signing => {
+                    ui.colored_label(
+                        RED,
+                        "That is an encryption key. Signatures are made and checked with a \
+                         signing key.",
+                    );
+                }
+                Ok(i) => {
+                    ui.monospace(fingerprint_lines(&i.fingerprint));
+                    if let Some(c) = &i.comment {
+                        ui.label(c);
+                    }
+                    ui.weak(advice);
+                }
+            },
+            None if none_to_offer => {
+                ui.weak(
+                    "No signing public key in your key folder yet. Choose a file, or add the \
+                     signer's key on the Keys tab.",
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// The name of the key in the key folder with this fingerprint.
+    fn key_named(&self, fingerprint: &str) -> Option<&str> {
+        self.keys
+            .entries
+            .iter()
+            .find(|e| matches!(&e.info, Some(Ok(i)) if i.fingerprint == fingerprint))
+            .map(|e| e.name.as_str())
     }
 
     fn sign_form(&mut self, ui: &mut egui::Ui) {
@@ -697,28 +876,7 @@ impl App {
             dialog,
             "Choose your signing key",
         );
-        match self.sign.sign_key.clone() {
-            Some(p) => match self.secret_info(&p).clone() {
-                Err(e) => {
-                    ui.colored_label(RED, e);
-                }
-                Ok(i) if i.kind != KeyKind::Signing => {
-                    ui.colored_label(
-                        RED,
-                        "That is an encryption key. A signature needs a signing key: make one \
-                         on the Keys tab.",
-                    );
-                }
-                Ok(i) if i.encrypted => {
-                    ui.weak("You will be asked for its passphrase.");
-                }
-                Ok(_) => {}
-            },
-            None if options.is_empty() => {
-                ui.weak("You have no signing key yet. Make one on the Keys tab (type: Signing).");
-            }
-            None => {}
-        }
+        self.signing_key_note(ui, self.sign.sign_key.clone(), options.is_empty());
         ui.add_space(8.0);
 
         ui.label(RichText::new("Save the signature as").strong());
@@ -781,38 +939,13 @@ impl App {
             dialog,
             "Choose the signer's public key",
         );
-        match self.sign.check_key.clone() {
-            Some(p) => match self.public_info(&p).clone() {
-                Err(e) => {
-                    ui.colored_label(RED, e);
-                }
-                Ok(i) if i.kind != KeyKind::Signing => {
-                    ui.colored_label(
-                        RED,
-                        "That is an encryption key. Signatures are checked with the signer's \
-                         signing public key.",
-                    );
-                }
-                Ok(i) => {
-                    ui.monospace(fingerprint_lines(&i.fingerprint));
-                    if let Some(c) = &i.comment {
-                        ui.label(c);
-                    }
-                    ui.weak(
-                        "A good signature only shows that this key signed the file. To know it \
-                         is the person you think, compare this fingerprint with theirs (by \
-                         phone or in person).",
-                    );
-                }
-            },
-            None if options.is_empty() => {
-                ui.weak(
-                    "No signing public key in your key folder yet. Choose a file, or add the \
-                     signer's key on the Keys tab.",
-                );
-            }
-            None => {}
-        }
+        self.signer_key_note(
+            ui,
+            self.sign.check_key.clone(),
+            options.is_empty(),
+            "A good signature only shows that this key signed the file. To know it is the \
+             person you think, compare this fingerprint with theirs (by phone or in person).",
+        );
         ui.add_space(8.0);
     }
 
@@ -886,6 +1019,15 @@ impl App {
         if let Some(note) = &self.keys.folder_note {
             ui.colored_label(AMBER, note);
         }
+        match &self.keys.deleted {
+            Some(Ok(m)) => {
+                ui.colored_label(GREEN, m);
+            }
+            Some(Err(e)) => {
+                ui.colored_label(RED, e);
+            }
+            None => {}
+        }
         if let Some(e) = &self.keys.scan_error {
             ui.colored_label(RED, e);
         }
@@ -951,6 +1093,17 @@ impl App {
                 );
             }
             Some(KeyAction::RemovePassphrase(key)) => self.confirm_remove = Some(key),
+            Some(KeyAction::Delete(name)) => {
+                if let Some(e) = self.keys.entries.iter().find(|e| e.name == name) {
+                    self.confirm_delete = Some(DeleteAsk {
+                        mine: e.is_mine(),
+                        signing: matches!(&e.secret_info, Some(Ok(s)) if s.kind == KeyKind::Signing)
+                            || matches!(&e.info, Some(Ok(i)) if i.kind == KeyKind::Signing),
+                        understood: false,
+                        name,
+                    });
+                }
+            }
             Some(KeyAction::EncryptTo(p)) => {
                 self.load_key(p);
                 self.enc.mode = EncryptMode::Keys;
@@ -973,12 +1126,13 @@ impl App {
                     .num_columns(2)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("Name");
+                        let label = ui.label("Name");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.keys.name)
                                 .hint_text("for example: alice")
                                 .desired_width(240.0),
-                        );
+                        )
+                        .labelled_by(label.id);
                         ui.end_row();
 
                         ui.label("Type");
@@ -988,13 +1142,14 @@ impl App {
                         });
                         ui.end_row();
 
-                        ui.label("Comment");
+                        let label = ui.label("Comment");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.keys.comment)
                                 .hint_text("optional, for example your name or e-mail")
                                 .char_limit(200)
                                 .desired_width(360.0),
-                        );
+                        )
+                        .labelled_by(label.id);
                         ui.end_row();
 
                         ui.label("Expires");
@@ -1133,6 +1288,7 @@ impl App {
                     input,
                     output: output.clone(),
                     armor: self.enc.armor,
+                    sign_with: self.enc.sign.then(|| self.enc.sign_key.clone()).flatten(),
                 });
                 self.start(ctx, op, output, "Encrypting");
             }
@@ -1149,6 +1305,11 @@ impl App {
                     key,
                     input,
                     output: output.clone(),
+                    verify_with: self
+                        .dec
+                        .require
+                        .then(|| self.dec.signer_key.clone())
+                        .flatten(),
                 });
                 self.start(ctx, op, output, "Decrypting");
             }
@@ -1196,10 +1357,11 @@ impl App {
                             (false, n) => format!("{n} public keys"),
                         };
                         let what = if r.folder { "Folder" } else { "File" };
+                        let also = if r.signed { ", and signed" } else { "" };
                         let at = r.output.as_deref().map(|p| p.display().to_string());
                         ui.colored_label(
                             GREEN,
-                            format!("{what} encrypted to {to}: {}", at.unwrap_or_default()),
+                            format!("{what} encrypted to {to}{also}: {}", at.unwrap_or_default()),
                         );
                     }
                     Ok(Summary::PassphraseChanged(r)) => {
@@ -1244,13 +1406,10 @@ impl App {
                             "Good signature: the file is exactly as the key's owner signed it.",
                         );
                         ui.monospace(fingerprint_lines(&r.signer));
-                        let known =
-                            self.keys.entries.iter().find(
-                                |e| matches!(&e.info, Some(Ok(i)) if i.fingerprint == r.signer),
-                            );
-                        match known {
-                            Some(e) => ui
-                                .label(format!("That is the key “{}” in your key folder.", e.name)),
+                        match self.key_named(&r.signer) {
+                            Some(n) => {
+                                ui.label(format!("That is the key “{n}” in your key folder."))
+                            }
                             None => ui.weak("That key is not in your key folder."),
                         };
                         ui.weak("This shows who holds that key, not who they are: compare the fingerprint with its owner.");
@@ -1276,12 +1435,23 @@ impl App {
                             ),
                         );
                         if let Some(fp) = &r.signer {
-                            ui.colored_label(
-                                AMBER,
-                                "This file was signed, and the signature is valid.",
-                            );
-                            ui.monospace(fingerprint_lines(fp));
-                            ui.weak("Nobody has checked who that is: compare it with the sender's fingerprint.");
+                            if r.signer_verified {
+                                ui.colored_label(
+                                    GREEN,
+                                    "Signed by the signer you chose, and the signature is valid.",
+                                );
+                                ui.monospace(fingerprint_lines(fp));
+                                if let Some(n) = self.key_named(fp) {
+                                    ui.label(format!("That is the key “{n}” in your key folder."));
+                                }
+                            } else {
+                                ui.colored_label(
+                                    AMBER,
+                                    "This file was signed, and the signature is valid.",
+                                );
+                                ui.monospace(fingerprint_lines(fp));
+                                ui.weak("Nobody has checked who that is: compare it with the sender's fingerprint, or choose the signer next time to require it.");
+                            }
                         }
                     }
                     Err(_) if outcome.cancelled && *what == "Checking signature" => {
@@ -1343,6 +1513,101 @@ impl App {
         }
     }
 
+    /// Forget a deleted key everywhere a form still points at it.
+    fn forget_key(&mut self, path: &Path) {
+        self.enc.keys.retain(|k| k != path);
+        for slot in [
+            &mut self.dec.key,
+            &mut self.dec.signer_key,
+            &mut self.enc.sign_key,
+            &mut self.sign.sign_key,
+            &mut self.sign.check_key,
+        ] {
+            if slot.as_deref() == Some(path) {
+                *slot = None;
+            }
+        }
+        self.keyinfo.remove(path);
+        self.secretinfo.remove(path);
+    }
+
+    fn show_confirm_delete(&mut self, ctx: &egui::Context) {
+        let Some(ask) = &mut self.confirm_delete else {
+            return;
+        };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            let name = &ask.name;
+            if ask.mine {
+                ui.heading(format!("Delete the key “{name}”?"));
+                ui.label(format!(
+                    "This deletes {name}.sec and {name}.pub from the key folder. Files encrypted \
+                     to this key can never be opened again unless you have a backup of \
+                     {name}.sec. This cannot be undone."
+                ));
+                if ask.signing {
+                    ui.label("You will no longer be able to sign with it.");
+                }
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut ask.understood,
+                    "I have a backup of the secret key, or I no longer need it",
+                );
+            } else {
+                ui.heading(format!("Remove the public key “{name}”?"));
+                ui.label(format!(
+                    "{name}.pub is removed from the key folder. The person still has their key, \
+                     and you can add it again."
+                ));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+                let label = if ask.mine { "Delete forever" } else { "Remove" };
+                let go = ui.add_enabled(
+                    ask.understood || !ask.mine,
+                    egui::Button::new(RichText::new(label).color(RED)),
+                );
+                if go.clicked() {
+                    choice = Some(true);
+                }
+            });
+        });
+        if modal.should_close() {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) => {
+                if let Some(ask) = self.confirm_delete.take() {
+                    self.delete_confirmed(&ask.name);
+                }
+            }
+            Some(false) => self.confirm_delete = None,
+            None => {}
+        }
+    }
+
+    fn delete_confirmed(&mut self, name: &str) {
+        let Some(entry) = self.keys.entries.iter().find(|e| e.name == name) else {
+            self.keys.deleted = Some(Err(format!("“{name}” is no longer in the key folder.")));
+            self.keys.needs_scan = true;
+            return;
+        };
+        self.keys.deleted = Some(match keys::delete_key(&self.keys.dir, entry) {
+            Ok(removed) => {
+                for p in &removed {
+                    self.forget_key(p);
+                }
+                Ok(format!("Deleted “{name}”."))
+            }
+            Err(e) => Err(e),
+        });
+        self.keys.needs_scan = true;
+    }
+
     fn show_confirm_remove(&mut self, ctx: &egui::Context) {
         let Some(key) = &self.confirm_remove else {
             return;
@@ -1401,6 +1666,10 @@ impl App {
             (Purpose::UnlockKey, false) => {
                 ("Unlock your key", "The passphrase of your secret key.")
             }
+            (Purpose::UnlockSigningKey, _) => (
+                "Unlock your signing key",
+                "The passphrase of the key you sign with.",
+            ),
             (Purpose::FilePassphrase, _) => {
                 ("Passphrase", "The passphrase this file was encrypted with.")
             }
@@ -1421,28 +1690,16 @@ impl App {
             ui.heading(title);
             ui.label(hint);
             ui.add_space(6.0);
-            let enter = |r: &egui::Response, ui: &egui::Ui| {
-                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            };
-            let first = ui.add(
-                egui::TextEdit::singleline(&mut *d.first)
-                    .password(true)
-                    .hint_text("Passphrase")
-                    .desired_width(f32::INFINITY),
+            submit |= secret_field(
+                ui,
+                d.id_first,
+                &mut d.first,
+                "Passphrase",
+                std::mem::take(&mut d.just_opened),
             );
-            if d.just_opened {
-                first.request_focus();
-                d.just_opened = false;
-            }
-            submit |= enter(&first, ui);
             if confirm {
-                let again = ui.add(
-                    egui::TextEdit::singleline(&mut *d.second)
-                        .password(true)
-                        .hint_text("Repeat passphrase")
-                        .desired_width(f32::INFINITY),
-                );
-                submit |= enter(&again, ui);
+                ui.add_space(4.0);
+                submit |= secret_field(ui, d.id_second, &mut d.second, "Repeat passphrase", false);
             }
             if let Some(e) = &d.error {
                 ui.colored_label(RED, e);
@@ -1461,10 +1718,10 @@ impl App {
 
         if submit && !cancel {
             let problem = if confirm {
-                if *d.first != *d.second {
+                if d.first.as_str() != d.second.as_str() {
                     Some("The passphrases do not match.".to_string())
                 } else {
-                    pqc::check_new_passphrase(&d.first)
+                    pqc::check_new_passphrase(d.first.as_str())
                         .err()
                         .map(|e| e.to_string())
                 }
@@ -1476,10 +1733,10 @@ impl App {
             match problem {
                 Some(p) => d.error = Some(p),
                 None => {
-                    let pass = Zeroizing::new(std::mem::take(&mut *d.first));
-                    d.second.zeroize();
+                    let pass = d.first.to_secret_string();
                     let d = self.ask.take().expect("dialog is open");
                     let _ = d.req.reply.send(Some(pass));
+                    // both buffers wipe themselves as the dialog is dropped
                 }
             }
         } else if cancel {
@@ -1642,6 +1899,9 @@ fn key_card(ui: &mut egui::Ui, e: &Entry, action: &mut Option<KeyAction>) {
             {
                 *action = Some(KeyAction::DecryptWith(p.clone()));
             }
+            if ui.button("Delete…").clicked() {
+                *action = Some(KeyAction::Delete(e.name.clone()));
+            }
         });
         if e.is_mine() && e.public.is_some() {
             ui.weak(
@@ -1694,11 +1954,13 @@ fn drop_zone<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R
 /// A path text box with a "Browse…" button.
 fn path_field(ui: &mut egui::Ui, field: &mut PathField, hint: &str) {
     ui.horizontal(|ui| {
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut field.text)
-                .hint_text(hint)
-                .desired_width(360.0),
-        );
+        let r = ui
+            .add(
+                egui::TextEdit::singleline(&mut field.text)
+                    .hint_text(hint)
+                    .desired_width(360.0),
+            )
+            .accessible_name(hint);
         if r.changed() {
             field.touched = true;
         }
@@ -1747,7 +2009,8 @@ impl eframe::App for App {
             let busy = self.running()
                 || self.ask.is_some()
                 || self.confirm.is_some()
-                || self.confirm_remove.is_some();
+                || self.confirm_remove.is_some()
+                || self.confirm_delete.is_some();
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Encrypt, "Encrypt");
@@ -1775,6 +2038,7 @@ impl eframe::App for App {
         });
         self.show_confirm(&ctx);
         self.show_confirm_remove(&ctx);
+        self.show_confirm_delete(&ctx);
         self.show_ask(&ctx);
     }
 }
@@ -1782,6 +2046,209 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draw `page` with accessibility on and list the interactive widgets a
+    /// screen reader would meet: their kind, and whether they have a name.
+    fn interactive_widgets(
+        mut page: impl FnMut(&mut egui::Ui),
+    ) -> Vec<(egui::accesskit::Role, bool)> {
+        use egui::accesskit::Role;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut update = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| page(ui));
+            update = out.platform_output.accesskit_update.take().or(update);
+            out.textures_delta.clear();
+        }
+        let tree = update.expect("an accessibility tree");
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| {
+                matches!(
+                    n.role(),
+                    Role::Button
+                        | Role::CheckBox
+                        | Role::RadioButton
+                        | Role::ComboBox
+                        | Role::TextInput
+                        | Role::PasswordInput
+                        | Role::Switch
+                        | Role::Link
+                )
+            })
+            .map(|(_, n)| {
+                let named = n.label().is_some_and(|l| !l.trim().is_empty())
+                    || n.value().is_some_and(|v| !v.trim().is_empty())
+                    || !n.labelled_by().is_empty();
+                (n.role(), named)
+            })
+            .collect()
+    }
+
+    /// The interactive widgets of `page` that have no name.
+    fn unnamed_widgets(page: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        interactive_widgets(page)
+            .into_iter()
+            .filter(|(_, named)| !named)
+            .map(|(role, _)| format!("{role:?}"))
+            .collect()
+    }
+
+    #[test]
+    fn the_dialogs_really_are_in_the_accessibility_tree() {
+        use egui::accesskit::Role;
+        let mut app = App::default();
+        let (reply, _) = std::sync::mpsc::sync_channel(1);
+        app.ask = Some(AskDialog {
+            req: AskRequest {
+                purpose: Purpose::NewPassphrase,
+                reply,
+            },
+            first: SecretBuf::new(),
+            second: SecretBuf::new(),
+            id_first: egui::Id::unique("a"),
+            id_second: egui::Id::unique("b"),
+            error: None,
+            just_opened: true,
+        });
+        let found = interactive_widgets(|ui| app.show_ask(&ui.ctx().clone()));
+        let count = |r| found.iter().filter(|(k, _)| *k == r).count();
+        assert_eq!(count(Role::PasswordInput), 2, "{found:?}");
+        assert_eq!(count(Role::Button), 2, "OK and Cancel: {found:?}");
+        app.ask = None;
+        app.confirm_delete = Some(DeleteAsk {
+            name: "alice".into(),
+            mine: true,
+            signing: false,
+            understood: false,
+        });
+        let found = interactive_widgets(|ui| app.show_confirm_delete(&ui.ctx().clone()));
+        let count = |r| found.iter().filter(|(k, _)| *k == r).count();
+        assert_eq!(count(Role::CheckBox), 1, "{found:?}");
+        assert_eq!(
+            count(Role::Button),
+            2,
+            "Cancel and Delete forever: {found:?}"
+        );
+    }
+
+    #[test]
+    fn every_button_box_and_field_has_a_name_for_screen_readers() {
+        let mut app = App::default();
+        let mut problems = Vec::new();
+        let mut check = |what: &str, found: Vec<String>| {
+            if !found.is_empty() {
+                problems.push(format!("{what}: {} unnamed {:?}", found.len(), found));
+            }
+        };
+        check("Encrypt", unnamed_widgets(|ui| app.encrypt_form(ui)));
+        app.enc.sign = true;
+        app.enc.mode = EncryptMode::Passphrase;
+        check(
+            "Encrypt (passphrase, signed)",
+            unnamed_widgets(|ui| app.encrypt_form(ui)),
+        );
+        check("Decrypt", unnamed_widgets(|ui| app.decrypt_form(ui)));
+        app.dec.require = true;
+        app.dec.mode = DecryptMode::Passphrase;
+        check(
+            "Decrypt (signer required)",
+            unnamed_widgets(|ui| app.decrypt_form(ui)),
+        );
+        app.sign.mode = SignMode::Sign;
+        check("Sign", unnamed_widgets(|ui| app.sign_form(ui)));
+        app.sign.mode = SignMode::Check;
+        check("Check", unnamed_widgets(|ui| app.sign_form(ui)));
+        check("Keys", unnamed_widgets(|ui| app.keys_tab(ui)));
+        check(
+            "Help",
+            unnamed_widgets(|ui| crate::help::show(ui, &app.keys.dir)),
+        );
+
+        // the pop-up dialogs, where passphrases and confirmations happen
+        let dialog = |purpose| {
+            let (reply, _) = std::sync::mpsc::sync_channel(1);
+            AskDialog {
+                req: AskRequest { purpose, reply },
+                first: SecretBuf::new(),
+                second: SecretBuf::new(),
+                id_first: egui::Id::unique("a"),
+                id_second: egui::Id::unique("b"),
+                error: Some("an error".into()),
+                just_opened: true,
+            }
+        };
+        for purpose in [
+            Purpose::UnlockKey,
+            Purpose::UnlockSigningKey,
+            Purpose::FilePassphrase,
+            Purpose::NewPassphrase,
+        ] {
+            app.ask = Some(dialog(purpose));
+            check(
+                &format!("Passphrase dialog {purpose:?}"),
+                unnamed_widgets(|ui| app.show_ask(&ui.ctx().clone())),
+            );
+        }
+        app.ask = None;
+        app.confirm_remove = Some(PathBuf::from("/keys/k.sec"));
+        check(
+            "Remove passphrase dialog",
+            unnamed_widgets(|ui| app.show_confirm_remove(&ui.ctx().clone())),
+        );
+        for mine in [true, false] {
+            app.confirm_delete = Some(DeleteAsk {
+                name: "alice".into(),
+                mine,
+                signing: mine,
+                understood: false,
+            });
+            check(
+                &format!("Delete dialog (own key: {mine})"),
+                unnamed_widgets(|ui| app.show_confirm_delete(&ui.ctx().clone())),
+            );
+        }
+        app.confirm = Some((
+            Op::Sign(SignJob {
+                key: "k.sec".into(),
+                input: "a".into(),
+                output: "a.sig".into(),
+            }),
+            PathBuf::from("a.sig"),
+            "Signing",
+        ));
+        check(
+            "Replace file dialog",
+            unnamed_widgets(|ui| app.show_confirm(&ui.ctx().clone())),
+        );
+        assert!(
+            problems.is_empty(),
+            "widgets with no name:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_deleted_key_is_forgotten_by_every_form() {
+        let mut app = App::default();
+        let gone = PathBuf::from("/keys/gone.pub");
+        let kept = PathBuf::from("/keys/kept.pub");
+        app.enc.keys = vec![gone.clone(), kept.clone()];
+        app.dec.key = Some(gone.clone());
+        app.dec.signer_key = Some(gone.clone());
+        app.enc.sign_key = Some(gone.clone());
+        app.sign.sign_key = Some(gone.clone());
+        app.sign.check_key = Some(kept.clone());
+        app.keyinfo.insert(gone.clone(), Err("x".into()));
+        app.secretinfo.insert(gone.clone(), Err("x".into()));
+        app.forget_key(&gone);
+        assert_eq!(app.enc.keys, std::slice::from_ref(&kept));
+        assert!(app.dec.key.is_none() && app.dec.signer_key.is_none());
+        assert!(app.enc.sign_key.is_none() && app.sign.sign_key.is_none());
+        assert_eq!(app.sign.check_key, Some(kept)); // other keys are left alone
+        assert!(app.keyinfo.is_empty() && app.secretinfo.is_empty());
+    }
 
     #[test]
     fn a_signature_is_named_after_its_file() {

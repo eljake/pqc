@@ -636,7 +636,8 @@ pub struct DecryptRequest<'a> {
     /// The passphrase for an encrypted key or a passphrase-encrypted file.
     pub ask: Ask<'a>,
     /// Require a valid signature by this signer (public key); the output
-    /// must then be a file, since the signature is checked after the data.
+    /// must then be on disk, not stdout, since the signature is checked after
+    /// the data. A file or folder that fails the check is removed.
     pub verify_with: Option<&'a Path>,
     /// `None` or `-` is stdin. Armored or binary, detected automatically.
     pub input: Option<PathBuf>,

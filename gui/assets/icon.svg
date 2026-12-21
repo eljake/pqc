@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>pqc</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4378e0"/>
+      <stop offset="1" stop-color="#1b2f6b"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <!-- two orbits, as around an atom: the "quantum" in post-quantum -->
+  <g fill="none" stroke="#ffffff" stroke-opacity="0.30" stroke-width="22">
+    <ellipse cx="512" cy="560" rx="380" ry="150" transform="rotate(-32 512 560)"/>
+    <ellipse cx="512" cy="560" rx="380" ry="150" transform="rotate(32 512 560)"/>
+  </g>
+  <!-- the padlock -->
+  <path d="M356 480 V392 a156 156 0 0 1 312 0 V480" fill="none" stroke="#ffffff"
+        stroke-width="84" stroke-linecap="round"/>
+  <rect x="272" y="456" width="480" height="340" rx="72" fill="#ffffff"/>
+  <circle cx="512" cy="592" r="56" fill="#1b2f6b"/>
+  <rect x="488" y="604" width="48" height="112" rx="22" fill="#1b2f6b"/>
+</svg>

@@ -60,20 +60,23 @@ Thanks to Alex for suggesting this.
   - [x] Encrypt and decrypt with file pickers, drag and drop and a passphrase dialog
   - [x] A help page in the window
   - [x] Sign a file and check a signature
-  - [ ] Sign while encrypting, and require a signature when decrypting
+  - [x] Sign while encrypting, and require a signature when decrypting
   - [x] Key generation and a key list (with fingerprints, expiry and passphrase status)
   - [x] Add a public key someone sent you to the key folder
   - [x] Add, change or remove a key's passphrase
   - [x] Remember the key folder between runs
-  - [ ] Delete a key
+  - [x] Delete a key (own keys need a confirmation and a tick)
   - [x] Show the fingerprint prominently when adding a key (public keys when encrypting)
   - [x] Run crypto on a background thread with progress for large files, and cancel
-  - [ ] A password widget that does not leave copies of the passphrase (see the threat model)
-  - [ ] Test with screen readers (VoiceOver, NVDA, Orca)
+  - [x] A password widget that does not leave copies of the passphrase: its own fixed, locked, self-wiping buffer; the system's copies before egui sees a key press cannot be reached (see the threat model)
+  - [x] Every control, field and dialog has an accessible name (checked by a test)
+  - [ ] Try it with real screen readers (VoiceOver, NVDA, Orca)
 - [ ] Release builds for the GUI on Windows, macOS and Linux
   - [x] Built and published with each release (Linux links glibc, built on an older runner)
   - [ ] Sign and notarize on macOS and sign on Windows (needs paid developer accounts)
-  - [ ] An app icon, an AppImage or .deb for Linux, a Windows installer
+  - [x] An app icon (`gui/assets/`, made from `icon.svg` by `make-icons.sh`)
+  - [x] A `.deb` and an `install.sh` for Linux, and a Windows installer (Inno Setup)
+  - [ ] An AppImage (needs downloading a third-party tool in the release pipeline)
 
 ## Distribution
 

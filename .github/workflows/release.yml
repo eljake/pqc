@@ -156,13 +156,50 @@ jobs:
               ;;
             Linux)
               cp "$bin" "$dir/pqc-gui"
+              cp gui/packaging/linux/install.sh gui/packaging/linux/io.github.eljake.pqc.desktop "$dir/"
+              cp gui/assets/icon-512.png "$dir/io.github.eljake.pqc.png"
               tar czf "dist/$dir.tar.gz" "$dir"
+
+              # The Debian package. The binary links only glibc and libgcc; the
+              # windowing and graphics libraries are loaded when it starts.
+              deb="pqc-gui_${version#v}_amd64"
+              root="build-deb/$deb"
+              install -D -m 755 "$bin" "$root/usr/bin/pqc-gui"
+              install -D -m 644 gui/packaging/linux/io.github.eljake.pqc.desktop \
+                "$root/usr/share/applications/io.github.eljake.pqc.desktop"
+              install -D -m 644 gui/assets/icon-512.png \
+                "$root/usr/share/icons/hicolor/512x512/apps/io.github.eljake.pqc.png"
+              install -D -m 644 gui/assets/icon-256.png \
+                "$root/usr/share/icons/hicolor/256x256/apps/io.github.eljake.pqc.png"
+              install -D -m 644 README.md "$root/usr/share/doc/pqc-gui/README.md"
+              install -D -m 644 LICENSE "$root/usr/share/doc/pqc-gui/copyright"
+              mkdir -p "$root/DEBIAN"
+              cat > "$root/DEBIAN/control" <<CONTROL
+          Package: pqc-gui
+          Version: ${version#v}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Installed-Size: $(du -sk "$root/usr" | cut -f1)
+          Depends: libc6 (>= 2.35), libgcc-s1
+          Recommends: libgl1, libxkbcommon0, libx11-6 | libwayland-client0, xdg-desktop-portal
+          Maintainer: eljake <eljake@users.noreply.github.com>
+          Homepage: https://github.com/eljake/pqc
+          Description: Post-quantum file and text encryption (graphical interface)
+           Encrypt, decrypt, sign and check files and folders with hybrid
+           post-quantum keys (X25519 with ML-KEM-768, and ML-DSA-65 signatures),
+           or with a passphrase.
+           .
+           This is a prototype. The command line program is a separate download.
+          CONTROL
+              dpkg-deb --build --root-owner-group "$root" "dist/$deb.deb"
               ;;
             macOS)
               # A minimal application bundle, signed ad hoc (not notarized).
               app="$dir/pqc.app"
-              mkdir -p "$app/Contents/MacOS"
+              mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
               cp "$bin" "$app/Contents/MacOS/pqc-gui"
+              cp gui/assets/icon.icns "$app/Contents/Resources/icon.icns"
               cat > "$app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -172,6 +209,7 @@ jobs:
             <key>CFBundleDisplayName</key><string>pqc</string>
             <key>CFBundleIdentifier</key><string>io.github.eljake.pqc</string>
             <key>CFBundleExecutable</key><string>pqc-gui</string>
+            <key>CFBundleIconFile</key><string>icon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>${version#v}</string>
             <key>CFBundleVersion</key><string>${version#v}</string>
@@ -187,6 +225,54 @@ jobs:
               ;;
           esac
           ls -l dist
+
+      - name: Check the Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq desktop-file-utils
+          desktop-file-validate gui/packaging/linux/io.github.eljake.pqc.desktop
+          deb=$(ls dist/*.deb)
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          # install it, look at what it put where, and remove it again
+          sudo dpkg -i "$deb"
+          test -x /usr/bin/pqc-gui
+          desktop-file-validate /usr/share/applications/io.github.eljake.pqc.desktop
+          test -f /usr/share/icons/hicolor/512x512/apps/io.github.eljake.pqc.png
+          sudo dpkg -r pqc-gui
+          ! test -e /usr/bin/pqc-gui
+          # the tarball's installer, into a scratch prefix
+          tar xzf dist/pqc-gui-*-linux.tar.gz -C "$RUNNER_TEMP"
+          PREFIX="$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/pqc-gui-*-linux/install.sh
+          test -x "$RUNNER_TEMP/prefix/bin/pqc-gui"
+          grep -q "^Exec=$RUNNER_TEMP/prefix/bin/pqc-gui" "$RUNNER_TEMP/prefix/share/applications/io.github.eljake.pqc.desktop"
+          PREFIX="$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/pqc-gui-*-linux/install.sh --remove
+          ! test -e "$RUNNER_TEMP/prefix/bin/pqc-gui"
+
+      - name: Build the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" "/DExe=$PWD\target\${{ matrix.target }}\release\pqc-gui.exe" "/DOut=$PWD\dist" gui\packaging\windows\pqc.iss
+          if ($LASTEXITCODE -ne 0) { throw "the installer could not be built" }
+          Get-ChildItem dist
+
+      - name: Test the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\*-setup.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP "pqc-install-test"
+          Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir" -Wait
+          if (-not (Test-Path "$dir\pqc-gui.exe")) { throw "the installer did not install the program" }
+          if (-not (Test-Path "$dir\unins000.exe")) { throw "the installer left no uninstaller" }
+          Start-Process -FilePath "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          # the uninstaller finishes its work after the program it started has returned
+          for ($i = 0; $i -lt 30 -and (Test-Path "$dir\pqc-gui.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$dir\pqc-gui.exe") { throw "the uninstaller left the program behind" }
 
       - uses: actions/upload-artifact@v7
         with:

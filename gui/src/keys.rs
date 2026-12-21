@@ -104,6 +104,43 @@ pub fn scan(dir: &Path) -> Result<Vec<Entry>, String> {
     Ok(by_name.into_values().collect())
 }
 
+/// Delete a key from the key folder: its secret key first, then its public
+/// key, stopping at the first error. If the secret key cannot be removed
+/// nothing is lost, and a public key left behind is harmless. Only files
+/// directly inside `dir` are ever touched. Returns the files removed.
+pub fn delete_key(dir: &Path, entry: &Entry) -> Result<Vec<PathBuf>, String> {
+    let files: Vec<&PathBuf> = entry.secret.iter().chain(entry.public.iter()).collect();
+    if files.is_empty() {
+        return Err("There is nothing to delete.".into());
+    }
+    if let Some(bad) = files.iter().find(|p| p.parent() != Some(dir)) {
+        return Err(format!(
+            "{} is not in the key folder, so it is not deleted.",
+            bad.display()
+        ));
+    }
+    let mut removed = Vec::new();
+    for p in files {
+        match fs::remove_file(p) {
+            Ok(()) => removed.push(p.clone()),
+            // already gone: that is what was wanted
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "{}: {e}{}",
+                    p.display(),
+                    if removed.is_empty() {
+                        ". Nothing was deleted."
+                    } else {
+                        ". Part of the key was deleted already."
+                    }
+                ));
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// A public key that was copied into the key folder.
 #[derive(Debug)]
 pub struct Imported {
@@ -422,6 +459,77 @@ mod tests {
         );
 
         assert_eq!(scan(&d).unwrap().len(), 2); // carol, and erin's lone .sec
+    }
+
+    #[test]
+    fn a_key_can_be_deleted_and_nothing_else_is_touched() {
+        let d = scratch("delete");
+        make(&d, "alice", KeyKind::Hybrid);
+        make(&d, "bob", KeyKind::Signing);
+        let there = scratch("delete-from");
+        let carol = make(&there, "carol", KeyKind::Hybrid);
+        import_public(&d, &carol.public_key).unwrap();
+        fs::write(d.join("notes.txt"), "keep me").unwrap();
+        let find = |name: &str| {
+            scan(&d)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.name == name)
+                .unwrap()
+        };
+
+        // one of our own keys: both files go, the rest stays
+        let removed = delete_key(&d, &find("alice")).unwrap();
+        assert_eq!(removed.len(), 2);
+        assert!(!d.join("alice.sec").exists() && !d.join("alice.pub").exists());
+        assert!(d.join("bob.sec").exists() && d.join("bob.pub").exists());
+        assert!(d.join("notes.txt").exists());
+
+        // somebody else's public key
+        assert_eq!(delete_key(&d, &find("carol")).unwrap().len(), 1);
+        assert!(!d.join("carol.pub").exists());
+
+        // a secret key whose public half is missing
+        fs::remove_file(d.join("bob.pub")).unwrap();
+        assert_eq!(delete_key(&d, &find("bob")).unwrap().len(), 1);
+        assert_eq!(scan(&d).unwrap().len(), 0);
+        assert!(d.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn deleting_refuses_files_outside_the_key_folder_and_empty_entries() {
+        let d = scratch("delete2");
+        let elsewhere = scratch("delete2-else");
+        let k = make(&elsewhere, "mallory", KeyKind::Hybrid);
+        let entry = scan(&elsewhere).unwrap().remove(0);
+        // an entry from another folder, or one reached through `..`, is refused
+        let err = delete_key(&d, &entry).unwrap_err();
+        assert!(err.contains("not in the key folder"), "{err}");
+        let sneaky = Entry {
+            name: "x".into(),
+            public: Some(d.join("../x.pub")),
+            secret: None,
+            info: None,
+            secret_info: None,
+        };
+        assert!(delete_key(&d, &sneaky).is_err());
+        assert!(k.secret_key.exists() && k.public_key.exists());
+        let nothing = Entry {
+            name: "n".into(),
+            public: None,
+            secret: None,
+            info: None,
+            secret_info: None,
+        };
+        assert!(delete_key(&d, &nothing).is_err());
+
+        // a file that vanished meanwhile is not an error
+        let e = {
+            make(&d, "gone", KeyKind::Hybrid);
+            scan(&d).unwrap().remove(0)
+        };
+        fs::remove_file(d.join("gone.pub")).unwrap();
+        assert_eq!(delete_key(&d, &e).unwrap().len(), 1);
     }
 
     #[test]

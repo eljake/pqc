@@ -31,6 +31,8 @@ pub const SECTIONS: &[Section] = &[
             "- Choose who can open it. Public keys: add each recipient's .pub file; any one of \
              them can decrypt. A passphrase: anyone who knows it can decrypt.",
             "- Check the name to save as, then press Encrypt. The result is a .enc file.",
+            "Tick \"Also sign it\" and choose your signing key to let the recipient know it came \
+             from you. They can then require your signature when they decrypt.",
             "Tick \"As text\" to get a .asc file instead, made of plain letters, which you can paste \
              into an email or chat message. Decrypting works the same for both.",
             "You are asked before an existing file is replaced. Cancel stops the work and leaves \
@@ -48,6 +50,9 @@ pub const SECTIONS: &[Section] = &[
             "If the sender also signed the file, the result shows the sender's fingerprint. That \
              only proves the same key signed it; compare the fingerprint with the sender's to be \
              sure who they are.",
+            "To accept a file only from a particular sender, tick \"Only accept it if it was \
+             signed by a particular person\" and choose their signing public key. A file that \
+             someone else signed, or that is not signed, is refused and nothing is written.",
         ],
     },
     Section {
@@ -73,6 +78,9 @@ pub const SECTIONS: &[Section] = &[
              their public key, use Add a public key… to put a copy in that folder, so you can pick \
              it when you encrypt. Change… points the tab at another folder, which is remembered \
              for next time.",
+            "Delete… on a key card removes the key from the folder. For one of your own keys this \
+             cannot be undone, and files encrypted to it can never be opened again unless you \
+             kept a backup of the .sec file.",
             "Share the .pub file freely. Never share the .sec file, and keep a backup of it: if it \
              is lost, or you forget its passphrase, files encrypted to you cannot be opened, and \
              nobody can reset that.",
@@ -111,12 +119,18 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "What this prototype cannot do yet",
         body: &[
-            "- Sign a file while encrypting it, require a signature when decrypting, delete a key, \
-             or securely erase the original after encrypting. The command-line program pqc does \
-             all of these.",
-            "The passphrase box is an ordinary text field: the toolkit may keep copies of what you \
-             type in memory. For the most sensitive work, prefer the command-line program. It \
-             has also not been tested with screen readers.",
+            "- Securely erase the original after encrypting. The command-line program pqc can \
+             (--shred).",
+            "- Type a passphrase with an input method (for example Chinese or Japanese) while it \
+             is being composed: the text appears once you confirm it. A passphrase can be at most \
+             1024 bytes.",
+            "The passphrase box keeps no undo history and wipes what you type as you delete it and \
+             when the window closes, but it cannot reach copies the system makes before the \
+             program sees a key press, and a pasted passphrase stays on the clipboard until \
+             something replaces it. For the most sensitive work, prefer the command-line program.",
+            "Every button, box and field has a name for screen readers, which an automatic test \
+             checks, but nobody has yet tried the window with a real screen reader (VoiceOver, \
+             NVDA or Orca). If you do, please report how it went.",
         ],
     },
 ];

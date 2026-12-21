@@ -145,10 +145,24 @@ those are neither locked nor zeroed. The same goes for the `PQC_PASSPHRASE`-styl
 shortcuts, which are a feature of the command line only. A GUI should use a
 dedicated password widget and call `pqc::mem::harden()` at start-up; until it
 does, treat its passphrase handling as weaker than the command line's.
-The prototype `pqc-gui` is such a program: it calls `harden()`, keeps the passphrase
-in buffers that are zeroed when dropped, and hands it to the library at once, but
-the text box (egui) keeps its own copies while you type, so it is the weaker choice
-for now.
+The prototype `pqc-gui` is such a program, and it does not use egui's text box for
+passphrases, because that box keeps an undo history with a copy of the text after
+every edit, for as long as the program runs, and never wipes it. Its own field
+(`gui/src/secret.rs`) keeps what is typed in one fixed 1 KiB buffer that never
+grows or moves (so no old copies are left behind), locked out of swap where the
+system allows, wipes every byte it deletes at once and the whole buffer when the
+dialog closes, offers no copy, cut, undo or selection, and wipes the copies of the
+typed text in egui's input events as soon as it has read them. It calls
+`harden()` and hands the passphrase to the library as a `Zeroizing<String>`.
+
+What this does not cover: the copies the operating system and windowing library
+make of keystrokes before egui sees them, which no application can reach; a
+passphrase pasted from the clipboard stays on the clipboard until something else
+replaces it (paste from a password manager that clears it); characters from an
+input method (for example Chinese or Japanese) appear only once the composition
+is committed; and it limits a passphrase to 1024 bytes. The field is announced to
+screen readers as a password input, but that has not been tested with one. For
+the most sensitive work the command line remains the more careful choice.
 
 `--shred` overwrites the input once and deletes it, after the ciphertext is
 written and synced. On SSDs, copy-on-write and journaling file systems, and

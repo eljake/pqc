@@ -74,6 +74,8 @@ pub struct EncryptJob {
     pub input: PathBuf,
     pub output: PathBuf,
     pub armor: bool,
+    /// Also sign with this signing key (`.sec`).
+    pub sign_with: Option<PathBuf>,
 }
 
 pub struct DecryptJob {
@@ -82,6 +84,8 @@ pub struct DecryptJob {
     pub input: PathBuf,
     /// A file, or the new folder for an encrypted folder.
     pub output: PathBuf,
+    /// Accept the file only if it is signed by this signer (`.pub`).
+    pub verify_with: Option<PathBuf>,
 }
 
 /// Why a passphrase is wanted, so that the dialog can say so.
@@ -89,6 +93,8 @@ pub struct DecryptJob {
 pub enum Purpose {
     /// Unlock the secret key.
     UnlockKey,
+    /// Unlock the key the file is being signed with.
+    UnlockSigningKey,
     /// The file was encrypted with a passphrase.
     FilePassphrase,
     /// Choose the passphrase to encrypt with (asked for twice).
@@ -194,6 +200,11 @@ fn run(
     let result = match op {
         Op::Encrypt(job) => {
             let new = || ask(Purpose::NewPassphrase);
+            let unlock_signer = || ask(Purpose::UnlockSigningKey);
+            let sign_with = job
+                .sign_with
+                .as_deref()
+                .map(|k| (k, &unlock_signer as api::Ask));
             let keys = match &job.to {
                 Target::Keys(k) => k.clone(),
                 Target::Passphrase => Vec::new(),
@@ -207,7 +218,7 @@ fn run(
                     input: Input::Path(job.input),
                     output: Some(job.output),
                     armor: job.armor,
-                    sign_with: None,
+                    sign_with,
                     allow_expired: false,
                     shred: false,
                     progress: Some(progress),
@@ -227,7 +238,7 @@ fn run(
                 api::DecryptRequest {
                     key: job.key.as_deref(),
                     ask: &unlock,
-                    verify_with: None,
+                    verify_with: job.verify_with.as_deref(),
                     input: Some(job.input),
                     output: Some(job.output),
                     progress: Some(progress),
@@ -237,7 +248,7 @@ fn run(
             .map(Summary::Decrypted)
         }
         Op::Sign(job) => {
-            let unlock = || ask(Purpose::UnlockKey);
+            let unlock = || ask(Purpose::UnlockSigningKey);
             api::sign(api::SignRequest {
                 key: &job.key,
                 ask: &unlock,
@@ -401,6 +412,7 @@ mod tests {
                 input: d.join("a.bin"),
                 output: d.join("a.enc"),
                 armor: false,
+                sign_with: None,
             }),
             || {},
         );
@@ -419,6 +431,7 @@ mod tests {
                 key: Some(secret),
                 input: d.join("a.enc"),
                 output: d.join("a.out"),
+                verify_with: None,
             }),
             || {},
         );
@@ -438,6 +451,7 @@ mod tests {
                 input: d.join("a.txt"),
                 output: d.join("a.enc"),
                 armor: true,
+                sign_with: None,
             }),
             || {},
         );
@@ -451,6 +465,7 @@ mod tests {
                     key: None,
                     input: d.join("a.enc"),
                     output: d.join("a.out"),
+                    verify_with: None,
                 }),
                 || {},
             );
@@ -487,6 +502,7 @@ mod tests {
                 input: d.join("big.bin"),
                 output: d.join("big.enc"),
                 armor: false,
+                sign_with: None,
             }),
             || {},
         );
@@ -506,6 +522,7 @@ mod tests {
                 key: Some(secret),
                 input: d.join("missing.enc"),
                 output: d.join("x"),
+                verify_with: None,
             }),
             || {},
         );
@@ -697,7 +714,7 @@ mod tests {
         // signing asks for the key's passphrase, and reports progress
         let h = spawn(sign_job(&seckey, &doc, &sig), || {});
         let (seen, asked, out) = drive(&h, vec![Some("a good passphrase 1")], |_, _| {});
-        assert_eq!(asked, [Purpose::UnlockKey]);
+        assert_eq!(asked, [Purpose::UnlockSigningKey]);
         assert!(
             matches!(out.result, Ok(Summary::Signed(_))),
             "{:?}",
@@ -738,6 +755,186 @@ mod tests {
         assert!(!d.join("x.sig").exists());
     }
 
+    fn encrypt_job(to: Target, input: &Path, output: &Path, sign_with: Option<&Path>) -> Op {
+        Op::Encrypt(EncryptJob {
+            to,
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+            armor: false,
+            sign_with: sign_with.map(Path::to_path_buf),
+        })
+    }
+
+    fn decrypt_job(key: &Path, input: &Path, output: &Path, verify_with: Option<&Path>) -> Op {
+        Op::Decrypt(DecryptJob {
+            key: Some(key.to_path_buf()),
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+            verify_with: verify_with.map(Path::to_path_buf),
+        })
+    }
+
+    #[test]
+    fn a_file_can_be_signed_while_encrypting_and_a_signer_required_when_decrypting() {
+        let d = scratch("signenc");
+        let (rcpt_pub, rcpt_sec) = keypair(&d);
+        let (signer_pub, signer_sec) = signing_key(&d, "s", Some("signer passphrase 1"));
+        let (other_pub, _) = signing_key(&d, "o", None);
+        let doc = d.join("doc.txt");
+        std::fs::write(&doc, "signed and sealed").unwrap();
+        let fp = api::key_info(&signer_pub).unwrap().fingerprint;
+
+        // encrypting and signing asks for the signing key's passphrase
+        let h = spawn(
+            encrypt_job(
+                Target::Keys(vec![rcpt_pub.clone()]),
+                &doc,
+                &d.join("s.enc"),
+                Some(&signer_sec),
+            ),
+            || {},
+        );
+        let (_, asked, out) = drive(&h, vec![Some("signer passphrase 1")], |_, _| {});
+        assert_eq!(asked, [Purpose::UnlockSigningKey]);
+        assert!(
+            matches!(out.result, Ok(Summary::Encrypted(ref r)) if r.signed),
+            "{:?}",
+            out.result.err()
+        );
+
+        // without a required signer, the signature is reported but not vouched for
+        let h = spawn(
+            decrypt_job(&rcpt_sec, &d.join("s.enc"), &d.join("o1"), None),
+            || {},
+        );
+        let out = drive(&h, vec![], |_, _| {}).2;
+        let Ok(Summary::Decrypted(r)) = out.result else {
+            panic!("decrypt")
+        };
+        assert!(r.signed && !r.signer_verified && r.signer.as_deref() == Some(fp.as_str()));
+
+        // with the right signer it is verified
+        let h = spawn(
+            decrypt_job(
+                &rcpt_sec,
+                &d.join("s.enc"),
+                &d.join("o2"),
+                Some(&signer_pub),
+            ),
+            || {},
+        );
+        let out = drive(&h, vec![], |_, _| {}).2;
+        let Ok(Summary::Decrypted(r)) = out.result else {
+            panic!("decrypt")
+        };
+        assert!(r.signer_verified);
+        assert_eq!(
+            std::fs::read_to_string(d.join("o2")).unwrap(),
+            "signed and sealed"
+        );
+
+        // the wrong signer is refused, and no plaintext is left behind
+        let h = spawn(
+            decrypt_job(&rcpt_sec, &d.join("s.enc"), &d.join("o3"), Some(&other_pub)),
+            || {},
+        );
+        let out = drive(&h, vec![], |_, _| {}).2;
+        assert!(out.result.is_err_and(|e| e.contains("signed")));
+        assert!(!d.join("o3").exists());
+        assert_eq!(leftovers(&d), 0);
+
+        // an unsigned file is refused when a signature is required
+        let h = spawn(
+            encrypt_job(Target::Keys(vec![rcpt_pub]), &doc, &d.join("u.enc"), None),
+            || {},
+        );
+        assert!(drive(&h, vec![], |_, _| {}).2.result.is_ok());
+        let h = spawn(
+            decrypt_job(
+                &rcpt_sec,
+                &d.join("u.enc"),
+                &d.join("o4"),
+                Some(&signer_pub),
+            ),
+            || {},
+        );
+        let out = drive(&h, vec![], |_, _| {}).2;
+        assert!(out.result.is_err() && !out.cancelled);
+        assert!(!d.join("o4").exists());
+
+        // folders work the same way: signed, accepted from the right signer only
+        let folder = d.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "in a folder").unwrap();
+        let (rp2, rs2) = keypair(&scratch("signenc3"));
+        let h = spawn(
+            encrypt_job(
+                Target::Keys(vec![rp2]),
+                &folder,
+                &d.join("f.enc"),
+                Some(&signer_sec),
+            ),
+            || {},
+        );
+        let out = drive(&h, vec![Some("signer passphrase 1")], |_, _| {}).2;
+        assert!(matches!(out.result, Ok(Summary::Encrypted(ref r)) if r.folder && r.signed));
+        let h = spawn(
+            decrypt_job(&rs2, &d.join("f.enc"), &d.join("f-bad"), Some(&other_pub)),
+            || {},
+        );
+        assert!(drive(&h, vec![], |_, _| {}).2.result.is_err());
+        assert!(!d.join("f-bad").exists());
+        let h = spawn(
+            decrypt_job(&rs2, &d.join("f.enc"), &d.join("f-ok"), Some(&signer_pub)),
+            || {},
+        );
+        let out = drive(&h, vec![], |_, _| {}).2;
+        assert!(
+            matches!(out.result, Ok(Summary::Decrypted(ref r)) if r.folder && r.signer_verified)
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("f-ok/a.txt")).unwrap(),
+            "in a folder"
+        );
+
+        // declining the signing key's dialog cancels, and writes nothing
+        let (rp, _) = keypair(&scratch("signenc2"));
+        let h = spawn(
+            encrypt_job(
+                Target::Keys(vec![rp]),
+                &doc,
+                &d.join("n.enc"),
+                Some(&signer_sec),
+            ),
+            || {},
+        );
+        let out = drive(&h, vec![None], |_, _| {}).2;
+        assert!(out.cancelled && !d.join("n.enc").exists());
+    }
+
+    #[test]
+    fn a_passphrase_and_a_signing_key_are_asked_for_in_that_order() {
+        let d = scratch("signpass");
+        let (_, signer_sec) = signing_key(&d, "s", Some("signer passphrase 1"));
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        let h = spawn(
+            encrypt_job(
+                Target::Passphrase,
+                &d.join("a.txt"),
+                &d.join("a.enc"),
+                Some(&signer_sec),
+            ),
+            || {},
+        );
+        let (_, asked, out) = drive(
+            &h,
+            vec![Some("signer passphrase 1"), Some("the file passphrase 1")],
+            |_, _| {},
+        );
+        assert_eq!(asked, [Purpose::UnlockSigningKey, Purpose::NewPassphrase]);
+        assert!(matches!(out.result, Ok(Summary::Encrypted(ref r)) if r.signed && r.passphrase));
+    }
+
     #[test]
     fn signing_can_be_declined_or_cancelled_and_leaves_nothing() {
         let d = scratch("sign-cancel");
@@ -773,6 +970,7 @@ mod tests {
                 input: d.join("a.txt"),
                 output: d.join("a.enc"),
                 armor: false,
+                sign_with: None,
             }),
             move || {
                 w.fetch_add(1, Ordering::Relaxed);
