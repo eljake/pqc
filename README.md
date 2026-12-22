@@ -15,6 +15,19 @@ authenticated 64 KiB chunks. It can also sign files with **ML-DSA-65** (FIPS 204
 > See the [threat model](THREAT_MODEL.md) for what it does and does not protect,
 > and [SECURITY.md](SECURITY.md) to report a vulnerability.
 
+## Install
+
+The command line program, with [Homebrew](https://brew.sh) on macOS (Apple Silicon
+or Intel) or Linux (x86_64):
+
+```sh
+brew install eljake/tap/pqc
+```
+
+Or download an archive from the [Releases](https://github.com/eljake/pqc/releases)
+page and check it against `SHA256SUMS.txt`. The graphical app is a separate download
+(see [Graphical interface](#graphical-interface)).
+
 ## Build
 
 ```sh
