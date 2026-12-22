@@ -30,7 +30,7 @@ The repository is a Cargo workspace of two crates:
 | --- | --- | --- |
 | `pqc` | `.` | The library: all the cryptography and file handling, and a front-end-neutral API in `pqc::api` |
 | `pqc-cli` | `cli/` | The `pqc` command: argument parsing, passphrase prompts, `--quiet`/`--json` |
-| `pqc-gui` | `gui/` | A graphical interface (prototype): see [Graphical interface](#graphical-interface-prototype) |
+| `pqc-gui` | `gui/` | A graphical interface: see [Graphical interface](#graphical-interface) |
 
 The library has no terminal code and no command-line parser, which is what lets a
 graphical interface share it. See [Using the library](#using-the-library).
@@ -422,7 +422,7 @@ grow in later versions, so read the fields you need and ignore the others.
 Passphrase prompts still go to the terminal (use `PQC_PASSPHRASE` and
 `PQC_NEW_PASSPHRASE` to avoid them).
 
-## Graphical interface (prototype)
+## Graphical interface
 
 Prebuilt apps are on the [Releases](https://github.com/eljake/pqc/releases) page,
 named `pqc-gui-…`, next to the command line archives. Check your download against
@@ -486,14 +486,14 @@ A window with five tabs, built with [egui](https://github.com/emilk/egui):
   other folder. Existing keys are never overwritten.
 - **Help** is a short guide inside the window: getting started, encrypting and
   decrypting, keys and fingerprints, passphrases, what the error messages mean and
-  what the prototype cannot do yet.
+  what the app cannot do yet.
 - A **passphrase dialog** appears when one is needed (and never for an unencrypted
   key). A new passphrase is asked for twice and must meet the length rule.
 - The work runs on a **background thread** with a progress bar and a **Cancel**
   button; a cancelled or failed run writes nothing. You are asked before an
   existing file is replaced.
 
-It is a prototype: it cannot yet securely erase the original after encrypting
+It cannot yet securely erase the original after encrypting
 (`--shred` on the command line does). Every button, box and field has an accessible
 name, which a test checks, but it has not been tried with a real screen reader. The key folder you choose is remembered between runs, in `gui-settings.txt` next to the
 `keys` folder (one line, safe to edit or delete); if that folder is gone at the

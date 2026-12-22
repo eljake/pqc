@@ -1,6 +1,6 @@
 [package]
 name = "pqc-gui"
-description = "Graphical interface for pqc (prototype)"
+description = "Graphical interface for pqc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

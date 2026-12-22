@@ -1,4 +1,4 @@
-//! `pqc-gui`: a graphical interface for pqc (prototype).
+//! `pqc-gui`: a graphical interface for pqc.
 
 // A Windows release build is a window program, not a console one: without this
 // a black console window opens behind it.

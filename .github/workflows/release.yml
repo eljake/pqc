@@ -190,7 +190,7 @@ jobs:
            post-quantum keys (X25519 with ML-KEM-768, and ML-DSA-65 signatures),
            or with a passphrase.
            .
-           This is a prototype. The command line program is a separate download.
+           The command line program is a separate download.
           CONTROL
               dpkg-deb --build --root-owner-group "$root" "dist/$deb.deb"
               ;;

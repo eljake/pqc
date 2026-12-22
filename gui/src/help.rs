@@ -117,7 +117,7 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "What this prototype cannot do yet",
+        title: "What the app cannot do yet",
         body: &[
             "- Securely erase the original after encrypting. The command-line program pqc can \
              (--shred).",

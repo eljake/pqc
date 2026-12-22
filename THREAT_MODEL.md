@@ -145,7 +145,7 @@ those are neither locked nor zeroed. The same goes for the `PQC_PASSPHRASE`-styl
 shortcuts, which are a feature of the command line only. A GUI should use a
 dedicated password widget and call `pqc::mem::harden()` at start-up; until it
 does, treat its passphrase handling as weaker than the command line's.
-The prototype `pqc-gui` is such a program, and it does not use egui's text box for
+The `pqc-gui` program is such a program, and it does not use egui's text box for
 passphrases, because that box keeps an undo history with a copy of the text after
 every edit, for as long as the program runs, and never wipes it. Its own field
 (`gui/src/secret.rs`) keeps what is typed in one fixed 1 KiB buffer that never

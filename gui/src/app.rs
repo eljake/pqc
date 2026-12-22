@@ -2067,7 +2067,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("pqc");
-                ui.weak("post-quantum encryption · prototype");
+                ui.weak("post-quantum encryption");
             });
             ui.separator();
             let busy = self.running()
