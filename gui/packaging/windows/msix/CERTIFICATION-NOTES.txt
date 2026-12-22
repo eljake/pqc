@@ -1,0 +1,17 @@
+pqc is a desktop app that encrypts, decrypts and signs files and folders on the user's PC, with post-quantum cryptography. It works entirely offline. It has no accounts, no sign-in, no purchases, no ads, no telemetry and makes no network connections, so no credentials or test account are needed.
+
+CAPABILITY
+runFullTrust only. It is a classic desktop program. It reads and writes the files the user picks in the standard Windows file dialogs, which needs full trust. It needs no other capability.
+
+HOW TO TEST
+1. Start pqc. Tabs: Encrypt, Decrypt, Sign, Keys, Help (Help explains everything).
+2. Encrypt with a passphrase: on Encrypt, choose any file (File... button, or drag one onto the window). Select "A passphrase". Click Encrypt. Type a passphrase of at least 12 characters, for example "correct horse battery staple", twice, then OK. The encrypted file is saved next to the original with the ending .enc, and a green message is shown.
+3. Decrypt: on Decrypt, choose the .enc file, select "A passphrase", click Decrypt, enter the same passphrase. The original is restored. (If the original still exists, the app asks before replacing it.) A wrong passphrase gives a clear error and writes nothing.
+4. Keys (optional): on Keys, open "Create a new key", type a name such as test, choose a type, leave the passphrase box ticked, Create. The key appears as a card. Use "Encrypt to this key" and "Use to decrypt" to try the same flow with a key. Signing keys are used on the Sign tab (sign a file, then check the signature).
+
+DATA
+Everything stays on the device. The app stores keys and one setting in the user's AppData folder (pqc). Nothing is ever sent anywhere. Privacy policy: https://github.com/eljake/pqc/blob/main/PRIVACY.md
+
+NOTES
+- The only link is Help > project page, which opens the default browser when clicked.
+- Source code (GPL-3.0) and issue tracker: https://github.com/eljake/pqc
