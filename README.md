@@ -424,6 +424,8 @@ Passphrase prompts still go to the terminal (use `PQC_PASSPHRASE` and
 
 ## Graphical interface
 
+![The pqc window, Encrypt tab](docs/pqc-gui.png)
+
 Prebuilt apps are on the [Releases](https://github.com/eljake/pqc/releases) page,
 named `pqc-gui-…`, next to the command line archives. Check your download against
 `SHA256SUMS.txt`. To build it yourself:
