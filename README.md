@@ -480,8 +480,10 @@ A window with five tabs, built with [egui](https://github.com/emilk/egui):
   *Create a new key* takes a name, a type (encryption or signing), an optional
   comment and expiry, and a passphrase (on by default; a warning shows if you turn
   it off). The folder is `~/Library/Application Support/pqc/keys` on macOS,
-  `%APPDATA%\pqc\keys` on Windows and `~/.local/share/pqc/keys` on Linux, and you can
-  point the tab at any other folder. Existing keys are never overwritten.
+  `%APPDATA%\pqc\keys` on Windows and `~/.local/share/pqc/keys` on Linux (the
+  Microsoft Store version uses `Documents\pqc\keys`, because Windows deletes a Store
+  app's app-data folder when it is uninstalled), and you can point the tab at any
+  other folder. Existing keys are never overwritten.
 - **Help** is a short guide inside the window: getting started, encrypting and
   decrypting, keys and fingerprints, passphrases, what the error messages mean and
   what the prototype cannot do yet.

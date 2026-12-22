@@ -1032,6 +1032,12 @@ impl App {
                 self.keys.choose_folder(keys::default_key_dir());
             }
         });
+        if keys::is_store_install() {
+            ui.weak(
+                "Installed from the Microsoft Store: your keys are kept in your Documents folder, \
+                 so uninstalling pqc does not delete them. Back them up anyway.",
+            );
+        }
         if let Some(note) = &self.keys.folder_note {
             ui.colored_label(AMBER, note);
         }

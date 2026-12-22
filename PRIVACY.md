@@ -14,7 +14,7 @@ pqc encrypts, decrypts and signs files on your own computer. It does not collect
 
 pqc stores only the following, in a folder for your user account (on Windows, `%APPDATA%\pqc`):
 
-- **Your keys**, in the key folder (`keys`, or a folder you choose). A secret key can be protected with a passphrase. You decide whether to back up, share or delete these files. Never share a secret key (`.sec`); a public key (`.pub`) is meant to be shared.
+- **Your keys**, in the key folder (`keys`, or a folder you choose). In the Microsoft Store version the default key folder is `Documents\pqc\keys`, so that uninstalling the app does not delete your keys. A secret key can be protected with a passphrase. You decide whether to back up, share or delete these files. Never share a secret key (`.sec`); a public key (`.pub`) is meant to be shared.
 - **One setting**: the location of the key folder, if you changed it (`gui-settings.txt`).
 
 Files that pqc creates (encrypted files, decrypted files, signatures) are saved only where you tell it to. Passphrases are held in memory only while they are needed and are not written to disk.

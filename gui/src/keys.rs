@@ -33,9 +33,39 @@ pub fn data_dir() -> Option<PathBuf> {
     base.map(|b| b.join("pqc"))
 }
 
-/// Where keys are kept unless the person chooses another folder.
+/// True when the program was installed from the Microsoft Store (an MSIX
+/// package), which puts it in a `WindowsApps` folder. Windows gives such a
+/// program a private copy of the app-data folder and deletes it when the
+/// program is uninstalled.
+pub fn is_store_install() -> bool {
+    cfg!(windows)
+        && std::env::current_exe()
+            .map(|exe| in_windows_apps(&exe))
+            .unwrap_or(false)
+}
+
+/// Whether `exe` is inside a `WindowsApps` folder, where packages are installed.
+fn in_windows_apps(exe: &Path) -> bool {
+    exe.components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+}
+
+/// Where keys are kept unless the person chooses another folder. A Store
+/// install keeps them in the Documents folder instead, because the app-data
+/// folder is deleted with the program and the keys are the only way to open
+/// the files encrypted to them.
 pub fn default_key_dir() -> PathBuf {
+    if is_store_install()
+        && let Some(docs) = env_dir("USERPROFILE").map(|h| h.join("Documents"))
+    {
+        return store_key_dir(&docs);
+    }
     data_dir().map_or_else(|| PathBuf::from("pqc-keys"), |d| d.join("keys"))
+}
+
+/// The key folder of a Store install, inside the given Documents folder.
+fn store_key_dir(documents: &Path) -> PathBuf {
+    documents.join("pqc").join("keys")
 }
 
 /// Create the key folder if needed. On Unix a folder made here is limited to
@@ -242,6 +272,35 @@ pub fn check_name(dir: &Path, name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use pqc::api::{KeyKind, KeygenRequest};
+
+    #[test]
+    fn a_program_in_a_windowsapps_folder_is_a_store_install() {
+        assert!(in_windows_apps(Path::new(
+            "C:/Program Files/WindowsApps/eljake.pqc_0.9.10.0_x64__abc/pqc-gui.exe"
+        )));
+        assert!(in_windows_apps(Path::new("/x/windowsapps/pqc-gui.exe")));
+        assert!(!in_windows_apps(Path::new("/usr/local/bin/pqc-gui")));
+        assert!(!in_windows_apps(Path::new(
+            "C:/Users/a/WindowsAppsBackup/pqc-gui.exe"
+        )));
+    }
+
+    #[test]
+    fn a_store_install_keeps_its_keys_in_documents() {
+        let k = store_key_dir(Path::new("/home/a/Documents"));
+        assert!(k.starts_with("/home/a/Documents"));
+        assert!(k.ends_with(Path::new("pqc").join("keys")));
+        // not under the app-data folder that is deleted with the program
+        assert!(!k.to_string_lossy().contains("AppData"));
+    }
+
+    #[test]
+    fn an_ordinary_install_keeps_the_usual_default() {
+        // the tests are never run from a Store package
+        assert!(!is_store_install());
+        let expected = data_dir().map_or_else(|| PathBuf::from("pqc-keys"), |d| d.join("keys"));
+        assert_eq!(default_key_dir(), expected);
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("pqc-gui-keys-{tag}-{}", std::process::id()));

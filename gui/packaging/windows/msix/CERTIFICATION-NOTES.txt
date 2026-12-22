@@ -10,7 +10,7 @@ HOW TO TEST
 4. Keys (optional): on Keys, open "Create a new key", type a name such as test, choose a type, leave the passphrase box ticked, Create. The key appears as a card. Use "Encrypt to this key" and "Use to decrypt" to try the same flow with a key. Signing keys are used on the Sign tab (sign a file, then check the signature).
 
 DATA
-Everything stays on the device. The app stores keys and one setting in the user's AppData folder (pqc). Nothing is ever sent anywhere. Privacy policy: https://github.com/eljake/pqc/blob/main/PRIVACY.md
+Everything stays on the device. The app stores keys in the user's Documents folder (Documents\pqc\keys) and one setting in AppData. Nothing is ever sent anywhere. Privacy policy: https://github.com/eljake/pqc/blob/main/PRIVACY.md
 
 NOTES
 - The only link is Help > project page, which opens the default browser when clicked.
