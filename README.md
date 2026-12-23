@@ -17,6 +17,9 @@ authenticated 64 KiB chunks. It can also sign files with **ML-DSA-65** (FIPS 204
 
 ## Install
 
+On Windows, the graphical app is in the
+[Microsoft Store](https://apps.microsoft.com/detail/9PCB3MF9FNKR).
+
 The command line program, with [Homebrew](https://brew.sh) on macOS (Apple Silicon
 or Intel) or Linux (x86_64):
 
