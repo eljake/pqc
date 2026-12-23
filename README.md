@@ -9,8 +9,8 @@ with each algorithm for every message and both are combined with
 ML-KEM are broken. The data is encrypted with **ChaCha20-Poly1305** in
 authenticated 64 KiB chunks. It can also sign files with **ML-DSA-65** (FIPS 204).
 
-> **Warning:** this is an unaudited hobby project. Do not rely on it to protect
-> data you cannot afford to lose or leak.
+> **Warning:** this is an unaudited hobby project. 
+> It hasn't had an independent security audit yet, so use it for learning and everyday privacy.
 >
 > See the [threat model](THREAT_MODEL.md) for what it does and does not protect,
 > and [SECURITY.md](SECURITY.md) to report a vulnerability.
